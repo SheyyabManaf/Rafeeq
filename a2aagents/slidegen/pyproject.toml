@@ -1,0 +1,41 @@
+[project]
+name = "slidegen-a2a-agent"
+version = "1.0.0"
+description = "Slidegen presentation generation agent — A2A Protocol"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    # A2A protocol
+    "a2a-sdk==0.3.25",
+    # Web server
+    "uvicorn>=0.34.0",
+    "starlette>=0.46.0",
+    "sse-starlette>=2.1.0",
+    # CLI
+    "click>=8.1.0",
+    # HTTP client (push notifications)
+    "httpx>=0.28.0",
+    # LangChain / LangGraph
+    "langchain>=0.3.0",
+    "langchain-core>=0.3.0",
+    "langchain-openai>=0.3.0",
+    "langgraph>=0.3.0",
+    # Azure
+    "azure-identity>=1.19.0",
+    "azure-storage-blob>=12.25.0",
+    # Presentation generation
+    "python-pptx>=1.0.0",
+    "pypdf>=5.5.0",
+    "python-docx>=1.1.2",
+    "lxml>=4.9.0",
+    # Utilities
+    "pydantic>=2.10.0",
+    "python-dotenv>=1.1.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

@@ -1,0 +1,64 @@
+# azure-services.yml
+# Consumed by PreCheck → ReadConfig
+
+services:
+  # Core services
+  appService: true
+  appServicePlan: true
+
+  # AI/ML – OFF by default. Set to true to deploy AOAI + your Foundry models.
+  openAI: true
+
+  # Legacy single-model fallback (ignored if openAIModels has entries)
+  openAIModel: "gpt-4o-mini"
+
+  # Multi‑model block. Uncomment when enabling AOAI deployments.
+  openAIModels:
+    # === Foundry Models (commented by default) ===
+
+    # --- Foundry GPT‑4o‑mini-transcribe ---
+    # - model: "gpt-4o-mini-transcribe"
+    #   deployment: "gpt-4o-mini-transcribe"
+    #   version: "2025-12-15"
+
+    # --- Foundry Whisper model ---
+    # - model: "whisper"
+    #   deployment: "whisper"
+    #   version: "001"
+
+  # Auto-assign AOAI role to Web App MI (dev/qa only; pipeline blocks in prod)
+  autoAssignAoaiRole: true
+
+  # Monitoring & Logging
+  appInsights: false
+  logAnalytics: false
+
+  # Storage
+  storageAccount: false
+
+  # Optional services
+  postgres: false
+  redis: false
+  cognitiveSearch: false
+
+appSettings:
+  # Base agent name used to derive resource names
+  AGENT_NAME: "template"
+
+  # The AOAI deployment name your app uses
+  AZURE_OPENAI_DEPLOYMENT: "gpt-4o-mini"
+
+  # Optional dedicated setting for Whisper (keep commented unless needed)
+  # AZURE_OPENAI_WHISPER_DEPLOYMENT: "whisper"
+
+  # API version your runtime expects
+  OPENAI_API_VERSION: "2024-10-21"
+
+  # Optional: override AOAI account name.
+  # If omitted, pipeline uses:
+  #   a2a-<AGENT_NAME>-cognitiveservice-<environment>
+  # AOAI_NAME: "a2a-testagentc-cognitiveservice-dev"
+
+  # (Optional) Add any other app settings—pipeline applies them automatically at deploy time
+  # LOG_LEVEL: "Information"
+  # FEATURE_FLAG_X: "true"

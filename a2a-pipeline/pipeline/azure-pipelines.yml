@@ -1,0 +1,1129 @@
+# =========================================
+# Unified Pipeline: Infra + Build + Deploy
+# =========================================
+
+trigger:
+  branches:
+    include: [main, qa, dev]
+
+pr:
+  branches:
+    include: [main, qa, dev]
+
+parameters:
+  - name: environment
+    displayName: Environment
+    type: string
+    default: dev
+    values: [dev, qa, prod]
+
+  - name: developer_repo
+    displayName: Developer Repository
+    type: string
+    default: 'self'
+
+  - name: allowImagePush
+    displayName: Allow Image Push
+    type: boolean
+    default: true
+
+  - name: requireImageExists
+    displayName: Require Image Exists
+    type: boolean
+    default: true
+
+variables:
+  - template: variables/global.yml
+
+  - ${{ if eq(parameters.environment, 'dev') }}:
+    - name: resourceGroupName
+      value: ${{ variables.resourceGroupNameDev }}
+    - name: subscriptionConnectionName
+      value: ${{ variables.subscriptionConnectionNameDev }}
+    - name: sharedVaultName
+      value: ${{ variables.sharedVaultNameDev }}
+    - name: storageAccountName
+      value: ${{ variables.storageAccountNameDev }}
+    - name: envShort
+      value: d
+
+  - ${{ if eq(parameters.environment, 'qa') }}:
+    - name: resourceGroupName
+      value: ${{ variables.resourceGroupNameQa }}
+    - name: subscriptionConnectionName
+      value: ${{ variables.subscriptionConnectionNameQa }}
+    - name: sharedVaultName
+      value: ${{ variables.sharedVaultNameQa }}
+    - name: storageAccountName
+      value: ${{ variables.storageAccountNameQa }}
+    - name: envShort
+      value: q
+
+  - ${{ if eq(parameters.environment, 'prod') }}:
+    - name: resourceGroupName
+      value: ${{ variables.resourceGroupNameProd }}
+    - name: subscriptionConnectionName
+      value: ${{ variables.subscriptionConnectionNameProd }}
+    - name: sharedVaultName
+      value: ${{ variables.sharedVaultNameProd }}
+    - name: storageAccountName
+      value: ${{ variables.storageAccountNameProd }}
+    - name: envShort
+      value: p
+
+  - name: aoaiFilterName
+    value: agent-customfilter
+
+  - name: fallbackTag
+    value: stable
+
+  # For clarity: you said you always use JFrog; keep this empty
+  - name: dockerRegistryServiceConnection
+    value: ''
+
+stages:
+- stage: PR_Validation
+  displayName: PR Validation
+  condition: eq(variables['Build.Reason'], 'PullRequest')
+  pool:
+    vmImage: ubuntu-latest
+  jobs:
+    - job: ValidateCode
+      displayName: Validate Docker Build
+      steps:
+        - task: Docker@2
+          displayName: Validate Docker Build
+          inputs:
+            command: build
+            Dockerfile: "$(Build.SourcesDirectory)/Dockerfile"
+            arguments: "--platform=linux/amd64"
+            addPipelineData: false
+            addBaseImageData: false
+
+- stage: PreCheck
+  displayName: 'Preflight: Config + Naming + Infra Detect'
+  condition: ne(variables['Build.Reason'], 'PullRequest')
+  jobs:
+    - job: ReadConfig
+      displayName: Read azure-services.yml
+      pool:
+        vmImage: ubuntu-latest
+      steps:
+        - checkout: self
+        - bash: |
+            set -e
+            if [ "${{ parameters.developer_repo }}" = "self" ]; then
+              CONFIG_FILE="$(Build.SourcesDirectory)/azure-services.yml"
+            else
+              CONFIG_FILE="$(Agent.BuildDirectory)/s/developer_repo/azure-services.yml"
+            fi
+            if [ ! -f "$CONFIG_FILE" ]; then
+              echo "ERROR: $CONFIG_FILE not found"
+              exit 1
+            fi
+            sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+            sudo chmod +x /usr/local/bin/yq
+
+            ENABLE_APP_SERVICE=$(yq -r '.services.appService' "$CONFIG_FILE")
+            ENABLE_OPENAI=$(yq -r '.services.openAI' "$CONFIG_FILE")
+            OPENAI_MODEL=$(yq -r '.services.openAIModel // ""' "$CONFIG_FILE")
+            OPENAI_MODELS_JSON=$(yq -c '.services.openAIModels // []' "$CONFIG_FILE")
+            ENABLE_APP_INSIGHTS=$(yq -r '.services.appInsights' "$CONFIG_FILE")
+            ENABLE_LOG_ANALYTICS=$(yq -r '.services.logAnalytics' "$CONFIG_FILE")
+            ENABLE_STORAGE=$(yq -r '.services.storageAccount' "$CONFIG_FILE")
+            AUTO_ASSIGN_AOAI=$(yq -r '.services.autoAssignAoaiRole // "true"' "$CONFIG_FILE")
+            AGENT_NAME=$(yq -r '.appSettings.AGENT_NAME // ""' "$CONFIG_FILE")
+            AZURE_OPENAI_DEPLOYMENT=$(yq -r '.appSettings.AZURE_OPENAI_DEPLOYMENT // ""' "$CONFIG_FILE")
+            AOAI_NAME_OVERRIDE=$(yq -r '.appSettings.AOAI_NAME // ""' "$CONFIG_FILE")
+
+            echo "##vso[task.setvariable variable=enableAppService;isOutput=true]$ENABLE_APP_SERVICE"
+            echo "##vso[task.setvariable variable=enableOpenAI;isOutput=true]$ENABLE_OPENAI"
+            echo "##vso[task.setvariable variable=openAIModel;isOutput=true]$OPENAI_MODEL"
+            echo "##vso[task.setvariable variable=openAIModelsJson;isOutput=true]$OPENAI_MODELS_JSON"
+            echo "##vso[task.setvariable variable=enableAppInsights;isOutput=true]$ENABLE_APP_INSIGHTS"
+            echo "##vso[task.setvariable variable=enableLogAnalytics;isOutput=true]$ENABLE_LOG_ANALYTICS"
+            echo "##vso[task.setvariable variable=enableStorage;isOutput=true]$ENABLE_STORAGE"
+            echo "##vso[task.setvariable variable=autoAssignAoaiRole;isOutput=true]$AUTO_ASSIGN_AOAI"
+            echo "##vso[task.setvariable variable=agentNameFromConfig;isOutput=true]$AGENT_NAME"
+            echo "##vso[task.setvariable variable=azureOpenAIDeployment;isOutput=true]$AZURE_OPENAI_DEPLOYMENT"
+            echo "##vso[task.setvariable variable=aoaiNameOverride;isOutput=true]$AOAI_NAME_OVERRIDE"
+          name: configVars
+
+    - job: DetectInfra
+      displayName: Resolve names + Detect infra
+      dependsOn: ReadConfig
+      pool:
+        vmImage: ubuntu-latest
+      variables:
+        agentNameBase:     $[ dependencies.ReadConfig.outputs['configVars.agentNameFromConfig'] ]
+        enableOpenAI:      $[ dependencies.ReadConfig.outputs['configVars.enableOpenAI'] ]
+        aoaiNameOverride:  $[ dependencies.ReadConfig.outputs['configVars.aoaiNameOverride'] ]
+      steps:
+        - task: AzureCLI@2
+          name: resolve
+          displayName: Compute names + check infra exists
+          inputs:
+            azureSubscription: $(subscriptionConnectionName)
+            scriptType: bash
+            scriptLocation: inlineScript
+            inlineScript: |
+              set -e
+              if [ -z "$(agentNameBase)" ]; then
+                echo "ERROR: appSettings.AGENT_NAME missing in azure-services.yml"
+                exit 1
+              fi
+              APP="a2a-$(agentNameBase)-${{ parameters.environment }}"
+              PLAN="a2a$(agentNameBase)plan$(envShort)"
+              APPI="a2a-$(agentNameBase)-appinsights-${{ parameters.environment }}"
+              COG="a2a-$(agentNameBase)-cognitiveservice-${{ parameters.environment }}"
+              KV="a2a$(agentNameBase)kv$(envShort)"
+              LAW="a2a-$(agentNameBase)-loganalytics-${{ parameters.environment }}"
+              if [ "$(enableOpenAI)" = "true" ]; then
+                if [ -n "$(aoaiNameOverride)" ]; then AOAI="$(aoaiNameOverride)"; else AOAI="$COG"; fi
+              else
+                AOAI=""
+              fi
+              echo "##vso[task.setvariable variable=appName;isOutput=true]$APP"
+              echo "##vso[task.setvariable variable=planName;isOutput=true]$PLAN"
+              echo "##vso[task.setvariable variable=appInsightsName;isOutput=true]$APPI"
+              echo "##vso[task.setvariable variable=logAnalyticsName;isOutput=true]$LAW"
+              echo "##vso[task.setvariable variable=cognitiveServiceName;isOutput=true]$COG"
+              echo "##vso[task.setvariable variable=aoaiName;isOutput=true]$AOAI"
+              echo "##vso[task.setvariable variable=keyVaultName;isOutput=true]$KV"
+
+              RG="$(resourceGroupName)"
+              RG_EXISTS=$(az group exists -n "$RG" -o tsv 2>/dev/null || echo "false")
+
+              APP_IN_RG="false"
+              if [ "$RG_EXISTS" = "true" ]; then
+                if az resource show --resource-group "$RG" --name "$APP" --resource-type "Microsoft.Web/sites" >/dev/null 2>&1; then
+                  APP_IN_RG="true"
+                fi
+              fi
+
+              EXISTING_RG=$(az resource list --resource-type Microsoft.Web/sites --name "$APP" --query "[0].resourceGroup" -o tsv 2>/dev/null || true)
+              if [ -n "$EXISTING_RG" ]; then
+                exp="$(echo "$RG" | tr '[:upper:]' '[:lower:]')"
+                act="$(echo "$EXISTING_RG" | tr '[:upper:]' '[:lower:]')"
+                if [ "$act" != "$exp" ]; then
+                  echo "ERROR: App name '$APP' is taken in another resource group: $EXISTING_RG"
+                  exit 1
+                fi
+              fi
+
+              if [ "$APP_IN_RG" = "true" ]; then
+                echo "##vso[task.setvariable variable=infraExists;isOutput=true]true"
+                echo "##vso[task.setvariable variable=infraNeeded;isOutput=true]false"
+              else
+                echo "##vso[task.setvariable variable=infraExists;isOutput=true]false"
+                echo "##vso[task.setvariable variable=infraNeeded;isOutput=true]true"
+              fi
+
+- stage: Retrieve_and_Package_Artifacts
+  displayName: Retrieve & Package Infra Artifacts
+  dependsOn: PreCheck
+  condition: ne(variables['Build.Reason'], 'PullRequest')
+  variables:
+    infraNeededFromPre: $[ stageDependencies.PreCheck.DetectInfra.outputs['resolve.infraNeeded'] ]
+  jobs:
+    - job: Package_Artifacts
+      displayName: Download & publish infra artifacts
+      pool:
+        vmImage: windows-latest
+      condition: eq(variables['infraNeededFromPre'], 'true')
+      steps:
+        - checkout: self
+        - task: CopyFiles@2
+          displayName: Copy Template Parameters
+          inputs:
+            SourceFolder: pipeline/template-parameters
+            TargetFolder: $(Build.ArtifactStagingDirectory)/template-parameters
+        - task: CopyFiles@2
+          displayName: Copy Global Variables
+          inputs:
+            SourceFolder: pipeline/variables
+            Contents: 'global.yml'
+            TargetFolder: $(Build.ArtifactStagingDirectory)/variables
+        - task: JFrogGenericArtifacts@1
+          displayName: Download Infra Artifacts
+          inputs:
+            command: Download
+            connection: $(artifactoryConnectionName)
+            specSource: taskConfiguration
+            failNoOp: true
+            fileSpec: |
+              {
+                "files": [
+                  { "pattern": "*", "target": "$(Build.ArtifactStagingDirectory)/storage/", "build": "com.<company>.cloud.azure:Storage-Account/$(storageAccountArtifactVersion)", "flat": "true" },
+                  { "pattern": "*", "target": "$(Build.ArtifactStagingDirectory)/appservice/", "build": "com.<company>.cloud.azure:App-Service/$(appServiceArtifactVersion)", "flat": "true" },
+                  { "pattern": "*", "target": "$(Build.ArtifactStagingDirectory)/appinsights/", "build": "com.<company>.cloud.azure:App-Insights/$(appInsightsArtifactVersion)", "flat": "true" },
+                  { "pattern": "*", "target": "$(Build.ArtifactStagingDirectory)/cog/", "build": "com.<company>.cloud.azure:Cognitive-Service/$(cognitiveServiceArtifactVersion)", "flat": "true" },
+                  { "pattern": "*", "target": "$(Build.ArtifactStagingDirectory)/loganalytics/", "build": "com.<company>.cloud.azure:Log-Analytics/$(logAnalyticsArtifactVersion)", "flat": "true" },
+                  { "pattern": "*", "target": "$(Build.ArtifactStagingDirectory)/postgres/", "build": "com.<company>.cloud.azure:PostgreSQL-Server/$(PostgresServerArtifactVersion)", "flat": "true" }
+                ]
+              }
+        - task: PublishPipelineArtifact@1
+          displayName: Publish buildArtifacts
+          inputs:
+            path: $(Build.ArtifactStagingDirectory)
+            artifact: buildArtifacts
+
+- stage: BuildResources
+  displayName: Infra + Runtime Resolve + Tag Update
+  dependsOn:
+    - PreCheck
+    - Retrieve_and_Package_Artifacts
+  condition: |
+    and(
+      ne(variables['Build.Reason'], 'PullRequest'),
+      in(dependencies.Retrieve_and_Package_Artifacts.result, 'Succeeded', 'Skipped')
+    )
+  variables:
+    infraNeededFromPre:  $[ stageDependencies.PreCheck.DetectInfra.outputs['resolve.infraNeeded'] ]
+    appName:             $[ stageDependencies.PreCheck.DetectInfra.outputs['resolve.appName'] ]
+    planName:            $[ stageDependencies.PreCheck.DetectInfra.outputs['resolve.planName'] ]
+    appInsightsName:     $[ stageDependencies.PreCheck.DetectInfra.outputs['resolve.appInsightsName'] ]
+    logAnalyticsName:    $[ stageDependencies.PreCheck.DetectInfra.outputs['resolve.logAnalyticsName'] ]
+    aoaiName:            $[ stageDependencies.PreCheck.DetectInfra.outputs['resolve.aoaiName'] ]
+    enableAppService:    $[ stageDependencies.PreCheck.ReadConfig.outputs['configVars.enableAppService'] ]
+    enableOpenAI:        $[ stageDependencies.PreCheck.ReadConfig.outputs['configVars.enableOpenAI'] ]
+    enableAppInsights:   $[ stageDependencies.PreCheck.ReadConfig.outputs['configVars.enableAppInsights'] ]
+    enableLogAnalytics:  $[ stageDependencies.PreCheck.ReadConfig.outputs['configVars.enableLogAnalytics'] ]
+    openAIModelsJson:    $[ stageDependencies.PreCheck.ReadConfig.outputs['configVars.openAIModelsJson'] ]
+  jobs:
+    - deployment: ProvisionInfra
+      displayName: Provision Infra (only if needed)
+      environment: ${{ parameters.environment }}
+      pool:
+        vmImage: windows-latest
+      condition: eq(variables['infraNeededFromPre'], 'true')
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - task: Bash@3
+                displayName: 'Guard: no shared KV provisioning (repo)'
+                inputs:
+                  targetType: inline
+                  script: |
+                    set -euo pipefail
+                    if [ "$(allowSharedKvProvisioning)" != "true" ]; then
+                      BLOCK_PATTERNS='(az[[:space:]]+keyvault[[:space:]]+(create|update|set-policy))|Microsoft\.KeyVault/vaults|accessPolicies'
+                      if grep -Eriq "$BLOCK_PATTERNS" "$(Build.SourcesDirectory)"; then exit 1; fi
+                    fi
+
+              - task: DownloadPipelineArtifact@2
+                displayName: Download buildArtifacts
+                inputs:
+                  artifact: buildArtifacts
+                  path: $(Pipeline.Workspace)/buildArtifacts
+
+              - task: Bash@3
+                displayName: 'Guard: no shared KV provisioning (artifacts)'
+                inputs:
+                  targetType: inline
+                  script: |
+                    set -euo pipefail
+                    if [ "$(allowSharedKvProvisioning)" != "true" ]; then
+                      ROOT="$(Pipeline.Workspace)/buildArtifacts"
+                      BLOCK_PATTERNS='Microsoft\.KeyVault/vaults|accessPolicies|az[[:space:]]+keyvault[[:space:]]+(create|update|set-policy)'
+                      if [ -d "$ROOT" ] && grep -Eriq "$BLOCK_PATTERNS" "$ROOT"; then exit 1; fi
+                    fi
+
+              - task: PowerShell@2
+                displayName: Generate App Service params
+                condition: eq(variables['enableAppService'], 'true')
+                inputs:
+                  targetType: inline
+                  script: |
+                    $schema = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
+                    $params = @{
+                      '$schema'      = $schema
+                      contentVersion = '1.0.0.0'
+                      parameters     = @{
+                        appServiceName     = @{ value = "$(appName)" }
+                        appServicePlanName = @{ value = "$(planName)" }
+                        AlwaysOn           = @{ value = "true" }
+                        PlatformInfo       = @{
+                          value = @{
+                            linuxPlatformVersion = "DOCKER|$(image_tag):${{ parameters.environment }}"
+                          }
+                        }
+                      }
+                    } | ConvertTo-Json -Depth 20
+                    $out = "$(Pipeline.Workspace)/buildArtifacts/template-parameters/app-service.generated.parameters.json"
+                    New-Item -ItemType Directory -Force -Path (Split-Path $out) | Out-Null
+                    $params | Out-File -FilePath $out -Encoding UTF8
+                    Write-Host "##vso[task.setvariable variable=AppSvcParams]$out"
+
+              - task: PowerShell@2
+                displayName: Generate AOAI params
+                condition: eq(variables['enableOpenAI'], 'true')
+                inputs:
+                  targetType: inline
+                  script: |
+                    $schema = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
+                    $params = @{
+                      '$schema'      = $schema
+                      contentVersion = '1.0.0.0'
+                      parameters     = @{
+                        name = @{ value = "$(aoaiName)" }
+                        sku  = @{ value = "$(openAISku)" }
+                        kind = @{ value = "$(openAIKind)" }
+                      }
+                    } | ConvertTo-Json -Depth 10
+                    $out = "$(Pipeline.Workspace)/buildArtifacts/template-parameters/cog.deploy.parameters.json"
+                    $params | Out-File -FilePath $out -Encoding UTF8
+                    Write-Host "##vso[task.setvariable variable=CogDeployParams]$out"
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision App Service Plan
+                condition: eq(variables['enableAppService'], 'true')
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/appservice/app-service-plan.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/app-service-plan.param.json
+                  deploymentMode: Incremental
+                  overrideParameters: >
+                    -appServicePlanName $(planName)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision App Service
+                condition: eq(variables['enableAppService'], 'true')
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/appservice/app-service.json
+                  csmParametersFile: $(AppSvcParams)
+                  deploymentMode: Incremental
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision Log Analytics
+                condition: eq(variables['enableLogAnalytics'], 'true')
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/loganalytics/log-analytics.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/log-analytics.param.json
+                  deploymentMode: Incremental
+                  overrideParameters: >
+                    -workspaceName $(logAnalyticsName)
+
+              - task: AzureCLI@2
+                displayName: Generate App Insights params
+                condition: and(eq(variables['enableAppInsights'], 'true'), eq(variables['enableLogAnalytics'], 'true'))
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  scriptType: pscore
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    $schema = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
+                    $rg  = "$(resourceGroupName)"
+                    $law = "$(logAnalyticsName)"
+                    $wsId = az monitor log-analytics workspace show -g $rg -n $law --query id -o tsv 2>/dev/null
+                    if ([string]::IsNullOrWhiteSpace($wsId)) { throw "Could not resolve Log Analytics workspace id." }
+                    $params = @{
+                      '$schema'      = $schema
+                      contentVersion = '1.0.0.0'
+                      parameters     = @{
+                        appInsightsName     = @{ value = "$(appInsightsName)" }
+                        applicationType     = @{ value = "web" }
+                        workspaceResourceId = @{ value = $wsId }
+                      }
+                    } | ConvertTo-Json -Depth 20
+                    $out = "$(Pipeline.Workspace)/buildArtifacts/template-parameters/app-insights.generated.json"
+                    $params | Out-File -FilePath $out -Encoding UTF8
+                    Write-Host "##vso[task.setvariable variable=AppiParams]$out"
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision App Insights
+                condition: and(eq(variables['enableAppInsights'], 'true'), eq(variables['enableLogAnalytics'], 'true'))
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/appinsights/app-insights.json
+                  csmParametersFile: $(AppiParams)
+                  deploymentMode: Incremental
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision Cognitive Service
+                condition: eq(variables['enableOpenAI'], 'true')
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/cog/cognitive-service.json
+                  csmParametersFile: $(CogDeployParams)
+                  deploymentMode: Incremental
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision OpenAI Custom Filter
+                condition: eq(variables['enableOpenAI'], 'true')
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/cog/cognitive-service-openai-customfilter.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/cognitive-service-openai-customfilter.param.json
+                  deploymentMode: Incremental
+                  overrideParameters: >
+                    -openAIInstance $(aoaiName)
+                    -name $(aoaiFilterName)
+
+              - task: AzureCLI@2
+                displayName: Provision OpenAI Model Deployments (multi-model via CLI)
+                condition: eq(variables['enableOpenAI'], 'true')
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -euo pipefail
+                    RG="$(resourceGroupName)"
+                    AOAI="$(aoaiName)"
+                    MODELS_JSON='$(openAIModelsJson)'
+
+                    if ! command -v jq >/dev/null 2>&1; then
+                      sudo apt-get update -y >/dev/null 2>&1 || true
+                      sudo apt-get install -y jq >/dev/null 2>&1 || true
+                    fi
+
+                    COUNT=$(echo "$MODELS_JSON" | jq 'length' 2>/dev/null || echo "0")
+                    if [ "$COUNT" -le 0 ]; then
+                      echo "No openAIModels array; skipping CLI multi-model deployment."
+                      exit 0
+                    fi
+
+                    echo "$MODELS_JSON" | jq -c '.[]' | while read -r item; do
+                      MODEL=$(echo "$item" | jq -r '.model')
+                      DEPLOYMENT=$(echo "$item" | jq -r '.deployment // .model')
+                      VERSION=$(echo "$item" | jq -r '.version // empty')
+
+                      if [ -z "$MODEL" ]; then
+                        echo "Skipping entry missing model"
+                        continue
+                      fi
+
+                      if az cognitiveservices account deployment show -g "$RG" -n "$AOAI" --deployment-name "$DEPLOYMENT" >/dev/null 2>&1; then
+                        echo "Deployment '$DEPLOYMENT' already exists; skipping."
+                        continue
+                      fi
+
+                      ARGS=( -g "$RG" -n "$AOAI" --deployment-name "$DEPLOYMENT" --model-name "$MODEL" --model-format OpenAI --scale-settings scale-type=Standard )
+                      if [ -n "$VERSION" ]; then
+                        ARGS+=( --model-version "$VERSION" )
+                      fi
+
+                      az cognitiveservices account deployment create "${ARGS[@]}" >/dev/null
+
+                      if [ -n "$VERSION" ]; then
+                        echo "Created deployment '$DEPLOYMENT' (model '$MODEL' version '$VERSION')."
+                      else
+                        echo "Created deployment '$DEPLOYMENT' (model '$MODEL')."
+                      fi
+                    done
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision OpenAI Model Deployment (legacy single)
+                condition: |
+                  and(
+                    eq(variables['enableOpenAI'], 'true'),
+                    eq(variables['openAIModelsJson'], '[]')
+                  )
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/cog/cognitive-service-openai-deployment.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/cognitive-service-openai-deployment-gpt4o-mini.param.json
+                  deploymentMode: Incremental
+                  overrideParameters: >
+                    -openAIInstance $(aoaiName)
+                    -contentFilter $(aoaiFilterName)
+
+    - job: ResolveRuntimeVars
+      displayName: Resolve Runtime Vars
+      dependsOn: ProvisionInfra
+      condition: in(dependencies.ProvisionInfra.result, 'Succeeded', 'Skipped')
+      pool:
+        vmImage: ubuntu-latest
+      steps:
+        - task: AzureCLI@2
+          name: setVars
+          displayName: Fetch runtime values
+          inputs:
+            azureSubscription: $(subscriptionConnectionName)
+            scriptType: bash
+            scriptLocation: inlineScript
+            inlineScript: |
+              set -e
+              RG="$(resourceGroupName)"
+              APPI="$(appInsightsName)"
+              APP="$(appName)"
+              SA="$(storageAccountName)"
+
+              az webapp identity assign -g "$RG" -n "$APP" >/dev/null 2>&1 || true
+              az extension add --name application-insights -y >/dev/null 2>&1 || true
+
+              AICONN=$(az monitor app-insights component show --app "$APPI" --resource-group "$RG" --query connectionString -o tsv 2>/dev/null || true)
+
+              BLOBCONN=""
+              if [ -n "$SA" ]; then
+                BLOBCONN=$(az storage account show-connection-string -g "$RG" -n "$SA" --query connectionString -o tsv 2>/dev/null || true)
+              fi
+
+              APP_PID=$(az webapp identity show -g "$RG" -n "$APP" --query principalId -o tsv 2>/dev/null || true)
+
+              echo "##vso[task.setvariable variable=AICONN;isOutput=true]$AICONN"
+              echo "##vso[task.setvariable variable=BLOBCONN;isOutput=true]$BLOBCONN"
+              echo "##vso[task.setvariable variable=APP_PRINCIPAL_ID;isOutput=true]$APP_PID"
+
+    - job: UpdateTagsAlways
+      displayName: Update Tags
+      dependsOn: ResolveRuntimeVars
+      condition: and(succeeded(), eq(variables['enableOpenAI'], 'true'))
+      pool:
+        vmImage: ubuntu-latest
+      variables:
+        APP_PRINCIPAL_ID: $[ dependencies.ResolveRuntimeVars.outputs['setVars.APP_PRINCIPAL_ID'] ]
+      steps:
+        - task: AzureCLI@2
+          displayName: Merge-safe tags
+          inputs:
+            azureSubscription: $(subscriptionConnectionName)
+            scriptType: bash
+            scriptLocation: inlineScript
+            inlineScript: |
+              set -e
+              RG="$(resourceGroupName)"
+              APP="$(appName)"
+              AOAI="$(aoaiName)"
+              AADSP="$(azureADServicePrincipal)"
+              APP_PID="$(APP_PRINCIPAL_ID)"
+
+              if [ -z "$AOAI" ] || [ -z "$APP_PID" ]; then exit 0; fi
+
+              AOAI_ID=$(az resource show -g "$RG" -n "$AOAI" --resource-type "Microsoft.CognitiveServices/accounts" --query id -o tsv 2>/dev/null || true)
+              APP_ID=$(az resource show -g "$RG" -n "$APP"  --resource-type "Microsoft.Web/sites" --query id -o tsv 2>/dev/null || true)
+
+              if [ -z "$AOAI_ID" ] || [ -z "$APP_ID" ]; then exit 0; fi
+
+              ROLE_ASSIGNMENTS="$APP_PID Cognitive Services OpenAI Contributor|$AADSP Cognitive Services OpenAI Contributor"
+              az resource update --ids "$AOAI_ID" --set tags.Application="$(deploymentEnv)" tags.Environment="${{ parameters.environment }}" tags.roleAssignments1="$ROLE_ASSIGNMENTS" tags.ingress1="$APP" >/dev/null
+              az resource update --ids "$APP_ID"  --set tags.egress1="$AOAI" >/dev/null
+
+- stage: Build_Agent_Server
+  displayName: Build & Push Image
+  dependsOn:
+    - BuildResources
+  condition: and(ne(variables['Build.Reason'], 'PullRequest'), succeeded('BuildResources'))
+  pool:
+    vmImage: ubuntu-latest
+  jobs:
+    - job: BuildImage
+      displayName: Build & Push (JFrog Only)
+      steps:
+        - checkout: self
+
+        # Compose tags and export as outputs for later stages
+        - bash: |
+            set -euo pipefail
+            if [ -z "$(image_tag)" ]; then
+              echo "variables.image_tag is empty"; exit 1
+            fi
+            echo "##vso[task.setvariable variable=image_full;isOutput=true]$(image_tag):${{ parameters.environment }}"
+            echo "##vso[task.setvariable variable=image_buildid;isOutput=true]$(image_tag):$(Build.BuildId)"
+            if [ "${{ parameters.environment }}" = "dev" ]; then
+              echo "##vso[task.setvariable variable=image_latest;isOutput=true]$(image_tag):latest"
+            else
+              echo "##vso[task.setvariable variable=image_latest;isOutput=true]"
+            fi
+            echo "Composed image_full=$(image_tag):${{ parameters.environment }}"
+            echo "Composed image_buildid=$(image_tag):$(Build.BuildId)"
+          displayName: Compose image tags (export)
+          name: compose
+
+        # Build image with env tag
+        - task: Docker@2
+          displayName: Docker Build
+          inputs:
+            command: build
+            Dockerfile: "$(Build.SourcesDirectory)/Dockerfile"
+            arguments: "--platform=linux/amd64 --load -t $(image_tag):${{ parameters.environment }}"
+            addPipelineData: false
+            addBaseImageData: false
+
+        # Create local buildId and (dev) latest tags
+        - bash: |
+            set -e
+            docker image inspect "$(image_tag):${{ parameters.environment }}" >/dev/null
+            docker tag "$(image_tag):${{ parameters.environment }}" "$(image_tag):$(Build.BuildId)"
+            if [ "${{ parameters.environment }}" = "dev" ]; then
+              docker tag "$(image_tag):${{ parameters.environment }}" "$(image_tag):latest"
+            fi
+            echo "Local tags prepared:"
+            docker images | grep -E "$(echo $(image_tag) | sed 's/[.[\()*^$|?+]/\\&/g')"
+          displayName: Prepare local tags
+
+        # ---- JFROG PUSHES ----
+        # 1) FIRST push → login
+        - task: JFrogDocker@1
+          displayName: JFrog Push (env tag)
+          retryCountOnTaskFailure: 5
+          condition: eq('${{ parameters.allowImagePush }}','true')
+          inputs:
+            command: Push
+            artifactoryConnection: $(artifactoryPushConnectionName)
+            imageName: "$(image_tag):${{ parameters.environment }}"
+            threads: '3'
+            skipLogin: false
+
+        # 2) SECOND push → reuse login
+        - task: JFrogDocker@1
+          displayName: JFrog Push (buildId tag)
+          retryCountOnTaskFailure: 5
+          condition: eq('${{ parameters.allowImagePush }}','true')
+          inputs:
+            command: Push
+            artifactoryConnection: $(artifactoryPushConnectionName)
+            imageName: "$(image_tag):$(Build.BuildId)"
+            threads: '3'
+            skipLogin: true
+
+        # 3) THIRD push (dev) → reuse login
+        - task: JFrogDocker@1
+          displayName: JFrog Push (latest tag - dev only)
+          retryCountOnTaskFailure: 5
+          condition: |
+            and(
+              eq('${{ parameters.environment }}','dev'),
+              eq('${{ parameters.allowImagePush }}','true')
+            )
+          inputs:
+            command: Push
+            artifactoryConnection: $(artifactoryPushConnectionName)
+            imageName: "$(image_tag):latest"
+            threads: '3'
+            skipLogin: true
+
+- stage: DeployApp
+  displayName: Deploy App Service
+  dependsOn:
+    - PreCheck
+    - BuildResources
+    - Build_Agent_Server
+  condition: |
+    and(
+      ne(variables['Build.Reason'], 'PullRequest'),
+      succeeded('BuildResources'),
+      in(stageDependencies.Build_Agent_Server.result, 'Succeeded', 'Failed')
+    )
+  pool:
+    vmImage: ubuntu-latest
+  variables:
+    appName: $[ stageDependencies.PreCheck.DetectInfra.outputs['resolve.appName'] ]
+    aoaiName: $[ stageDependencies.PreCheck.DetectInfra.outputs['resolve.aoaiName'] ]
+    CONFIG_OPENAI_DEPLOYMENT: $[ stageDependencies.PreCheck.ReadConfig.outputs['configVars.azureOpenAIDeployment'] ]
+    AICONN: $[ stageDependencies.BuildResources.ResolveRuntimeVars.outputs['setVars.AICONN'] ]
+    BLOBCONN: $[ stageDependencies.BuildResources.ResolveRuntimeVars.outputs['setVars.BLOBCONN'] ]
+    enableOpenAI: $[ stageDependencies.PreCheck.ReadConfig.outputs['configVars.enableOpenAI'] ]
+    autoAssignAoaiRole: $[ stageDependencies.PreCheck.ReadConfig.outputs['configVars.autoAssignAoaiRole'] ]
+
+    # IMPORTANT: read the JOB result (BuildImage) from Build_Agent_Server
+    BuildAgentServerResult: $[ stageDependencies.Build_Agent_Server.BuildImage.result ]
+
+    # Pull build outputs from the Build stage step named 'compose'
+    BuiltImage:        $[ stageDependencies.Build_Agent_Server.BuildImage.outputs['compose.image_full'] ]
+    BuiltImageId:      $[ stageDependencies.Build_Agent_Server.BuildImage.outputs['compose.image_buildid'] ]
+    BuiltImageLatest:  $[ stageDependencies.Build_Agent_Server.BuildImage.outputs['compose.image_latest'] ]
+
+  jobs:
+    - deployment: DeployJob
+      displayName: Deploy
+      environment: ${{ parameters.environment }}
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - bash: |
+                  set -e
+                  AL="${{ parameters.allowImagePush }}"; AL="$(echo "$AL" | tr '[:upper:]' '[:lower:]')"
+                  if [ "$AL" != "true" ]; then
+                    echo "Image push is disabled (allowImagePush=false). Deploy will use fallback image."
+                  fi
+                displayName: 'Notice: push disabled - fallback image'
+
+              - bash: |
+                  set -e
+                  echo "allowImagePush: ${{ parameters.allowImagePush }}"
+                  echo "Build_Agent_Server result (job): $(BuildAgentServerResult)"
+                  echo "fallbackImageRef (raw): $(fallbackImageRef)"
+                  echo "BuiltImage (output from Build): $(BuiltImage)"
+                  echo "BuiltImageId (output from Build): $(BuiltImageId)"
+                  echo "BuiltImageLatest (output from Build): $(BuiltImageLatest)"
+                  echo "image_tag (base): $(image_tag)"
+                  echo "fallbackTag: $(fallbackTag)"
+
+                  EFFECTIVE=""
+                  if [ "$(BuildAgentServerResult)" = "Succeeded" ] && [ -n "$(BuiltImage)" ]; then
+                    echo "Choosing freshly built image."
+                    # If you prefer immutable deploys, uncomment next line and comment the one after:
+                    # EFFECTIVE="$(BuiltImageId)"
+                    EFFECTIVE="$(BuiltImage)"
+                  else
+                    echo "Choosing fallback image."
+                    FB="$(fallbackImageRef)"
+                    if [[ -z "$FB" || "$FB" == *'$('* ]]; then
+                      FB="$(image_tag):$(fallbackTag)"
+                    fi
+                    EFFECTIVE="$FB"
+                  fi
+
+                  echo "##vso[task.setvariable variable=effective_image]$EFFECTIVE"
+                  echo "Selected image: $EFFECTIVE"
+                displayName: Select image (new or fallback)
+
+              - bash: |
+                  set -e
+                  if [ -z "$(effective_image)" ]; then
+                    echo "No effective_image resolved; skipping deploy."
+                    echo "##vso[task.setvariable variable=skip_deploy]true"
+                  else
+                    echo "effective_image: $(effective_image)"
+                    echo "##vso[task.setvariable variable=skip_deploy]false"
+                  fi
+                displayName: Validate image
+
+              - task: AzureCLI@2
+                displayName: 'Sanity: Resource Group'
+                condition: ne(variables['skip_deploy'], 'true')
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -euo pipefail
+                    EXPECTED_RG="$(resourceGroupName)"
+                    ACTUAL_RG="$(az group show --name "$EXPECTED_RG" --query name -o tsv 2>/dev/null || true)"
+                    if [ -z "$ACTUAL_RG" ]; then exit 1; fi
+                    if [ "$(echo "$EXPECTED_RG" | tr '[:upper:]' '[:lower:]')" != "$(echo "$ACTUAL_RG" | tr '[:upper:]' '[:lower:]')" ]; then exit 1; fi
+
+              - task: AzureCLI@2
+                name: DetectOS
+                displayName: Detect App OS
+                condition: ne(variables['skip_deploy'], 'true')
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -e
+                    RG="$(resourceGroupName)"
+                    APP="$(appName)"
+                    KIND=$(az webapp show -g "$RG" -n "$APP" --query "kind" -o tsv 2>/dev/null || echo "")
+                    RESERVED=$(az webapp show -g "$RG" -n "$APP" --query "reserved" -o tsv 2>/dev/null || echo "")
+                    if [ -z "$KIND" ]; then
+                      echo "Could not detect app kind; Web App may not exist yet."; exit 1
+                    fi
+                    if [ "$RESERVED" = "true" ] || [[ "$KIND" == *"linux"* ]]; then
+                      echo "##vso[task.setvariable variable=isLinux]true"
+                    else
+                      echo "##vso[task.setvariable variable=isLinux]false"
+                    fi
+
+              - task: AzureCLI@2
+                displayName: Apply App Settings (dynamic + fixed)
+                condition: ne(variables['skip_deploy'], 'true')
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -euo pipefail
+                    RG="$(resourceGroupName)"
+                    APP="$(appName)"
+
+                    SLOT_ARGS=()
+                    if [ "${{ parameters.environment }}" = "prod" ]; then
+                      SLOT_ARGS+=( --slot main )
+                    fi
+
+                    FILES=()
+                    [ -f "$(Build.SourcesDirectory)/.env" ] && FILES+=("$(Build.SourcesDirectory)/.env")
+                    [ -f "$(Build.SourcesDirectory)/.env.${{ parameters.environment }}" ] && FILES+=("$(Build.SourcesDirectory)/.env.${{ parameters.environment }}")
+
+                    declare -a KV_ARGS=()
+                    for f in "${FILES[@]}"; do
+                      while IFS= read -r line || [ -n "$line" ]; do
+                        line="${line#"${line%%[![:space:]]*}"}"
+                        line="${line%"${line##*[![:space:]]}"}"
+                        [[ -z "$line" || "${line:0:1}" == "#" ]] && continue
+                        line="${line#export }"
+                        key="${line%%=*}"
+                        val="${line#*=}"
+                        key="${key%"${key##*[![:space:]]}"}"; key="${key#"${key%%[![:space:]]*}"}"
+                        [[ -z "$key" ]] && continue
+                        val="${val%\"}"; val="${val#\"}"; val="${val%\'}"; val="${val#\'}"
+                        KV_ARGS+=("${key}=${val}")
+                      done < "$f"
+                    done
+
+                    KV_ARGS+=(
+                      "DOCKER_REGISTRY_SERVER_URL=https://your-registry.example.com"
+                      "DOCKER_REGISTRY_SERVER_PASSWORD=@Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=jfrogrepokey)"
+                      "DOCKER_REGISTRY_SERVER_USERNAME=<registry-username>"
+                      "WEBSITES_PORT=$(APP_PORT)"
+                      "PORT=$(APP_PORT)"
+                      "APPLICATIONINSIGHTS_CONNECTION_STRING=$(AICONN)"
+                      "BLOB_CONNECTION_STRING=$(BLOBCONN)"
+                      "AZURE_OPENAI_DEPLOYMENT=$(CONFIG_OPENAI_DEPLOYMENT)"
+                      "AZURE_OPENAI_ENDPOINT=https://$(aoaiName).openai.azure.com/"
+                      "OPENAI_API_VERSION=$(OPENAI_API_VERSION)"
+                    )
+
+                    az webapp config appsettings set \
+                      --resource-group "$RG" \
+                      --name "$APP" \
+                      "${SLOT_ARGS[@]}" \
+                      --settings "${KV_ARGS[@]}" \
+                      --only-show-errors -o none
+
+              - task: AzureCLI@2
+                displayName: Ensure Web App MI has Secret Get/List on Shared KV
+                condition: ne(variables['skip_deploy'], 'true')
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -euo pipefail
+                    RG="$(resourceGroupName)"
+                    APP="$(appName)"
+                    KV_NAME="$(sharedVaultName)"
+
+                    if [ -z "$KV_NAME" ]; then
+                      echo "No sharedVaultName configured; skipping MI->KV permission."
+                      exit 0
+                    fi
+
+                    MI_ID="$(az webapp identity show -g "$RG" -n "$APP" --query principalId -o tsv 2>/dev/null || true)"
+                    if [ -z "$MI_ID" ]; then
+                      az webapp identity assign -g "$RG" -n "$APP" --only-show-errors -o none || true
+                      MI_ID="$(az webapp identity show -g "$RG" -n "$APP" --query principalId -o tsv 2>/dev/null || true)"
+                    fi
+                    if [ -z "$MI_ID" ]; then
+                      echo "Could not resolve Web App MI principalId; skipping MI->KV permission."
+                      exit 0
+                    fi
+
+                    KV_ID="$(az keyvault show -n "$KV_NAME" --query id -o tsv 2>/dev/null || true)"
+                    RBAC="$(az keyvault show -n "$KV_NAME" --query properties.enableRbacAuthorization -o tsv 2>/dev/null || true)"
+                    if [ -z "$KV_ID" ]; then
+                      echo "Key Vault '$KV_NAME' not found or not accessible; skipping."
+                      exit 0
+                    fi
+
+                    if [ "$RBAC" = "true" ]; then
+                      echo "KV uses RBAC; assigning 'Key Vault Secrets User'."
+                      az role assignment create \
+                        --assignee-object-id "$MI_ID" \
+                        --assignee-principal-type ServicePrincipal \
+                        --role "Key Vault Secrets User" \
+                        --scope "$KV_ID" \
+                        --only-show-errors -o none || true
+                    else
+                      echo "KV uses access policies; granting secret get/list."
+                      az keyvault set-policy \
+                        -n "$KV_NAME" \
+                        --object-id "$MI_ID" \
+                        --secret-permissions get list \
+                        --only-show-errors -o none || true
+                    fi
+
+                    echo "MI->KV permission step completed (best-effort)."
+
+              - task: AzureCLI@2
+                displayName: Configure EasyAuth v1 (classic)
+                condition: and(ne(variables['skip_deploy'], 'true'), eq(variables['EnableAuthV1'], 'true'))
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -euo pipefail
+                    RG="$(resourceGroupName)"
+                    APP="$(appName)"
+                    CLIENT_ID="$(AAD_CLIENT_ID)"
+                    TENANT_ID="$(TENANT_ID)"
+
+                    if [ -z "$CLIENT_ID" ] || [ -z "$TENANT_ID" ]; then
+                      echo "EnableAuthV1=true but AAD_CLIENT_ID/TENANT_ID not set. Failing auth step."
+                      exit 1
+                    fi
+
+                    az extension add --name authV2 -y --only-show-errors -o none || true
+
+                    SLOT_ARG=()
+                    if [ "${{ parameters.environment }}" = "prod" ]; then
+                      SLOT_ARG+=( --slot main )
+                    fi
+
+                    CFG_VERS="$(az webapp auth config-version show -g "$RG" -n "$APP" "${SLOT_ARG[@]}" --query configVersion -o tsv 2>/dev/null || echo '')"
+                    if [ "$CFG_VERS" = "v2" ]; then
+                      echo "App is on auth config v2; reverting to v1 (classic) before update..."
+                      az webapp auth config-version revert -g "$RG" -n "$APP" "${SLOT_ARG[@]}" --only-show-errors -o none
+                    fi
+
+                    HOST_MAIN="$(az webapp show -g "$RG" -n "$APP" --query defaultHostName -o tsv)"
+                    AUDIENCES=( "https://${HOST_MAIN}/.auth/login/aad/callback" )
+
+                    if [ "${{ parameters.environment }}" = "prod" ]; then
+                      HOST_SLOT="$(az webapp show -g "$RG" -n "$APP" --slot main --query defaultHostName -o tsv)"
+                      AUDIENCES+=( "https://${HOST_SLOT}/.auth/login/aad/callback" )
+                    fi
+
+                    az webapp auth-classic update \
+                      -g "$RG" \
+                      -n "$APP" \
+                      "${SLOT_ARG[@]}" \
+                      --enabled true \
+                      --action LoginWithAzureActiveDirectory \
+                      --runtime-version "~1" \
+                      --token-store true \
+                      --aad-client-id "$CLIENT_ID" \
+                      --aad-token-issuer-url "https://sts.windows.net/${TENANT_ID}/" \
+                      --aad-allowed-token-audiences "${AUDIENCES[@]}" \
+                      --only-show-errors -o none
+
+                    echo "Classic (v1) EasyAuth configured."
+
+              - task: AzureCLI@2
+                displayName: Mark registry creds as slot settings (prod)
+                condition: and(ne(variables['skip_deploy'], 'true'), eq('${{ parameters.environment }}','prod'))
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -e
+                    RG="$(resourceGroupName)"; APP="$(appName)"
+                    az webapp config appsettings set \
+                      -g "$RG" -n "$APP" --slot main \
+                      --slot-settings DOCKER_REGISTRY_SERVER_PASSWORD DOCKER_REGISTRY_SERVER_USERNAME \
+                      --only-show-errors -o none
+
+              - task: AzureCLI@2
+                displayName: Deploy Container (Linux)
+                condition: and(ne(variables['skip_deploy'], 'true'), eq(variables.isLinux, 'true'))
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -e
+                    RG="$(resourceGroupName)"
+                    APP="$(appName)"
+                    SLOT_ARGS=()
+                    if [ "${{ parameters.environment }}" = "prod" ]; then
+                      SLOT_ARGS+=( --slot main )
+                    fi
+                    az webapp config container set \
+                      --resource-group "$RG" \
+                      --name "$APP" \
+                      "${SLOT_ARGS[@]}" \
+                      --docker-custom-image-name "$(effective_image)" \
+                      --docker-registry-server-url "https://your-registry.example.com" \
+                      --only-show-errors -o none
+                    az webapp restart -g "$RG" -n "$APP" "${SLOT_ARGS[@]}"
+
+              - task: AzureCLI@2
+                displayName: Deploy Container (Windows)
+                condition: and(ne(variables['skip_deploy'], 'true'), ne(variables.isLinux, 'true'))
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -e
+                    RG="$(resourceGroupName)"
+                    APP="$(appName)"
+                    SLOT_ARGS=()
+                    if [ "${{ parameters.environment }}" = "prod" ]; then
+                      SLOT_ARGS+=( --slot main )
+                    fi
+                    az webapp config set \
+                      --resource-group "$RG" \
+                      --name "$APP" \
+                      "${SLOT_ARGS[@]}" \
+                      --windows-fx-version "DOCKER|$(effective_image)" \
+                      --only-show-errors -o none
+                    az webapp restart -g "$RG" -n "$APP" "${SLOT_ARGS[@]}"
+
+              - task: AzureCLI@2
+                displayName: AOAI Role Check
+                condition: and(ne(variables['skip_deploy'], 'true'), eq(variables['enableOpenAI'], 'true'))
+                continueOnError: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set +e
+                    RG="$(resourceGroupName)"
+                    APP="$(appName)"
+                    MI_ID="$(az webapp identity show -g "$RG" -n "$APP" --query principalId -o tsv)"
+                    AOAI_ID="$(az resource show -g "$RG" -n "$(aoaiName)" --resource-type Microsoft.CognitiveServices/accounts --query id -o tsv)"
+                    HAS_ROLE="$(az role assignment list --assignee $MI_ID --scope "$AOAI_ID" --role "Cognitive Services OpenAI User" --query "[].id" -o tsv)"
+                    if [ -z "$HAS_ROLE" ]; then
+                      echo "##vso[task.setvariable variable=AOAI_ROLE_MISSING]true"
+                    else
+                      echo "##vso[task.setvariable variable=AOAI_ROLE_MISSING]false"
+                    fi
+                    set -e
+
+              - task: AzureCLI@2
+                displayName: AOAI Role Auto-Assign
+                condition: and(ne(variables['skip_deploy'], 'true'), eq(variables['enableOpenAI'], 'true'), eq(variables['AOAI_ROLE_MISSING'], 'true'), eq(variables['autoAssignAoaiRole'], 'true'), ne('${{ parameters.environment }}','prod'))
+                continueOnError: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set +e
+                    RG="$(resourceGroupName)"
+                    APP="$(appName)"
+                    MI_ID="$(az webapp identity show -g "$RG" -n "$APP" --query principalId -o tsv)"
+                    AOAI_ID="$(az resource show -g "$RG" -n "$(aoaiName)" --resource-type Microsoft.CognitiveServices/accounts --query id -o tsv)"
+                    az role assignment create --role "Cognitive Services OpenAI User" --assignee-object-id "$MI_ID" --assignee-principal-type ServicePrincipal --scope "$AOAI_ID" || true
+                    set -e
+
+              - task: AzureAppServiceManage@0
+                displayName: Swap 'main' to Production
+                condition: and(ne(variables['skip_deploy'], 'true'), eq('${{ parameters.environment }}','prod'))
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  Action: Swap Slots
+                  WebAppName: $(appName)
+                  ResourceGroupName: $(resourceGroupName)
+                  SourceSlot: main
+                  SwapWithProduction: true

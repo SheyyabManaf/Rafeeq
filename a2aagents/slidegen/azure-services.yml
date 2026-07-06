@@ -1,0 +1,33 @@
+# azure-services.yml
+# Consumed by PreCheck -> ReadConfig in the unified A2A pipeline.
+
+services:
+  appService: true
+  appServicePlan: true
+
+  # Use a stronger shared deployment in dev, while preserving the same
+  # deployment name for any environment that provisions its own AOAI resource.
+  openAI: true
+  openAIModel: "gpt-5.4"
+  openAIModels:
+    - model: "gpt-5.4"
+      deployment: "gpt-5.4"
+      version: "2025-04-01-preview"
+  autoAssignAoaiRole: true
+
+  # SlideGen's legacy infrastructure pipeline provisions monitoring resources,
+  # so keep those enabled during migration to the unified pipeline.
+  appInsights: true
+  logAnalytics: true
+
+  # SlideGen should provision and own its storage like the other standalone A2A agents.
+  storageAccount: true
+
+  postgres: false
+  redis: false
+  cognitiveSearch: false
+
+appSettings:
+  AGENT_NAME: "slidegen"
+  AZURE_OPENAI_DEPLOYMENT: "gpt-5.4"
+  OPENAI_API_VERSION: "2025-04-01-preview"

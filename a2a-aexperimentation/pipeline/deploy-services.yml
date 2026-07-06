@@ -1,0 +1,565 @@
+trigger: none
+
+variables:
+  - template: variables/global.yml
+  - name: branchName
+    value: $(Build.SourceBranchName)
+  - ${{ if eq(variables['Build.SourceBranchName'], 'main') }}:
+    - template: variables/prod.yml
+  - ${{ if eq(variables['Build.SourceBranchName'], 'qa') }}:
+    - template: variables/qa.yml
+  - ${{ if eq(variables['Build.SourceBranchName'], 'dev') }}:
+    - template: variables/dev.yml
+
+stages:
+  - stage: Retrieve_and_Package_Artifacts
+    displayName: Retrieve and Package Pipeline Artifacts
+    pool:
+      vmImage: windows-latest
+    jobs:
+      - job: Package_Artifacts
+        displayName: Package Artifacts
+        steps:
+          - task: CopyFiles@2
+            displayName: Stage Template Parameters
+            inputs:
+              SourceFolder: pipeline
+              TargetFolder: $(Build.ArtifactStagingDirectory)
+          - task: JFrogGenericArtifacts@1
+            displayName: Download Artifactory Artifacts
+            inputs:
+              command: Download
+              connection: $(artifactoryConnectionName)
+              specSource: taskConfiguration
+              failNoOp: true
+              fileSpec: |
+                {
+                  "files": [    
+                    {
+                      "pattern": "*",
+                      "target": "$(Build.ArtifactStagingDirectory)/",
+                      "build": "com.<company>.cloud.azure:Storage-Account/$(storageAccountArtifactVersion)",
+                      "flat": "true"
+                    },
+                    {
+                      "pattern": "*",
+                      "target": "$(Build.ArtifactStagingDirectory)/",
+                      "build": "com.<company>.cloud.azure:Key-Vault/$(keyVaultArtifactVersion)",
+                      "flat": "true"
+                    },
+                    {
+                      "pattern": "*",
+                      "target": "$(Build.ArtifactStagingDirectory)/",
+                      "build": "com.<company>.cloud.azure:App-Service/$(appServiceArtifactVersion)",
+                      "flat": "true"
+                    },
+                    {
+                      "pattern": "*",
+                      "target": "$(Build.ArtifactStagingDirectory)/",
+                      "build": "com.<company>.cloud.azure:App-Insights/$(appInsightsArtifactVersion)",
+                      "flat": "true"
+                    },
+                    {
+                      "pattern": "*",
+                      "target": "$(Build.ArtifactStagingDirectory)/",
+                      "build": "com.<company>.cloud.azure:Cognitive-Service/$(cognitiveServiceArtifactVersion)",
+                      "flat": "true"
+                    },
+                    {
+                      "pattern": "*",
+                      "target": "$(Build.ArtifactStagingDirectory)/",
+                      "build": "com.<company>.cloud.azure:Log-Analytics/$(logAnalyticsArtifactVersion)",
+                      "flat": "true"
+                    },
+                    {
+                      "pattern": "*",
+                      "target": "$(Build.ArtifactStagingDirectory)/",
+                      "build": "com.<company>.cloud.azure:Cognitive-Search/$(CognitiveSearchArtifactVersion)",
+                      "flat": "true"
+                    }     
+                  ]
+                }
+          - task: PublishPipelineArtifact@1
+            displayName: Publish Artifactory Pipeline Artifacts
+            inputs:
+              path: $(Build.ArtifactStagingDirectory)
+              artifact: buildArtifacts
+
+  - stage: BuildResources
+    displayName: Build Resources
+    dependsOn:
+      - Retrieve_and_Package_Artifacts
+    jobs:
+    - deployment: Validate_Provision_Base
+      displayName: Validate & Provision Web App & OpenAI
+      pool:
+        vmImage: windows-latest
+      environment: $(deploymentEnv)
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+
+              #########################################
+              # ARM Template and Parameter Validation #
+              #########################################
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Validate Agent App Service Plan
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/app-service-plan.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/app-service-plan.param.json
+                  deploymentMode: Validation
+                  overrideParameters: -appServicePlanName $(appServicePlanName)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Validate Add Agent App Service Auth
+                enabled: false
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/app-service-authsettings.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/app-service-authsettings.param.json
+                  deploymentMode: Validation
+                  useWithoutJSON: true
+                  overrideParameters: -appServiceName $(appServiceName) -clientId $(clientId)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Validate Cognitive Service
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/cognitive-service.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/cognitive-service-openai.param.json
+                  deploymentMode: Validation
+                  overrideParameters:
+                    -tags {"roleAssignments1":"$(wa.appServicePrincipalId.value) Cognitive Services OpenAI Contributor|$(azureADServicePrincipal) Cognitive Services OpenAI Contributor", "ingress1":"$(wa.appServiceName.value)"}
+                    -name $(openAIname)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Validate GPT-4-o model
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/cognitive-service-openai-deployment.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/cognitive-service-openai-deployment-gpt4o-mini.param.json
+                  deploymentMode: Validation
+                  overrideParameters:
+                    -openAIInstance $(openAIname)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Validate Cognitive Service GPT-4.1-mini Model
+                enabled: false
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(OpenAI2Location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/cognitive-service-openai-deployment.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/cognitive-service-openai-deployment-gpt41-mini.param.json
+                  deploymentMode: Validation
+                  overrideParameters:
+                    -openAIInstance $(openAIname)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Validate AI Search
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/cognitive-search.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/ai-search-service.param.json
+                  deploymentMode: Validation
+                  useWithoutJSON: true
+                  deploymentOutputs: search
+                  overrideParameters:
+                    -cognitiveSearchName $(cognitiveSearchName)
+                    -tags {"roleAssignments1":"$(wa.appServicePrincipalId.value) Search Index Data Contributor|$(wa.appServicePrincipalId.value) Search Service Contributor","roleAssignments2":"$(azureADServicePrincipal) Search Index Data Contributor|$(azureADServicePrincipal) Search Service Contributor", "ingress1":"$(wa.appServiceName.value)"}
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Validate Agent App Service
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/app-service.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/app-service.param.json
+                  deploymentMode: Validation
+                  overrideParameters: -appServiceName $(appServiceName)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Validate Agent App Service Main Slot
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/app-service-deployment-slot.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/app-service-slot-main.param.json
+                  deploymentMode: Validation
+                  overrideParameters:
+                    -appServiceName $(appServiceName)
+                    -appServicePlanName $(appServicePlanName)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Validate App Insights
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/app-insights.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/app-insights.param.json
+                  deploymentMode: Validation
+                  overrideParameters:
+                    -appInsightsName $(appInsightsName)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Validate Storage Account
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/storage-account.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/storage-account.param.json
+                  deploymentMode: Validation
+                  overrideParameters:
+                    -storageTagValues {"roleAssignments1":"$(wa.appServicePrincipalId.value) Storage File Data SMB Share Contributor|$(wa.appServicePrincipalId.value) Storage Blob Data Contributor",
+                    "roleAssignments2":"$(azureADServicePrincipal) Storage File Data SMB Share Contributor|$(azureADServicePrincipal) Storage Blob Data Contributor"}
+                    -storageAccountName $(storageAccountName)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Validate Agent Key Vault
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/key-vault.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/test-agent-key-vault.param.json
+                  deploymentMode: Validation
+                  overrideParameters:
+                    -vaultName $(vaultName)
+
+              ######################################
+              # ARM Template Resource Provisioning #
+              ######################################
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision Agent App Service Plan
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/app-service-plan.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/app-service-plan.param.json
+                  deploymentMode: Incremental
+                  useWithoutJSON: true
+                  overrideParameters: -appServicePlanName $(appServicePlanName)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision Agent App Service
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/app-service.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/app-service.param.json
+                  deploymentMode: Incremental
+                  deploymentOutputs: wa
+                  useWithoutJSON: true
+                  overrideParameters:
+                    -appServiceName $(appServiceName)
+                    -appServicePlanName $(appServicePlanName)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Add Agent App Service Auth
+                enabled: false
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/app-service-authsettings.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/app-service-authsettings.param.json
+                  deploymentMode: Incremental
+                  useWithoutJSON: true
+                  overrideParameters:
+                    -appServiceName $(appServiceName) 
+                    -clientId $(clientId)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision Agent App Service Main Slot
+                condition: eq(variables['branchName'], 'main')
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/app-service-deployment-slot.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/app-service-slot-main.param.json
+                  deploymentMode: Incremental
+                  useWithoutJSON: true
+                  overrideParameters:
+                    -appServiceName $(appServiceName)
+                    -appServicePlanName $(appServicePlanName)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision Cognitive Service
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/cognitive-service.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/cognitive-service-openai.param.json
+                  deploymentMode: Incremental
+                  deploymentOutputs: ai
+                  overrideParameters:
+                    -tags {"roleAssignments1":"$(wa.appServicePrincipalId.value) Cognitive Services OpenAI Contributor|$(azureADServicePrincipal) Cognitive Services OpenAI Contributor", "ingress1":"$(wa.appServiceName.value)"}
+                    -name $(openAIname)
+                  useWithoutJSON: true
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision Custom Content Filter
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/cognitive-service-openai-customfilter.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/cognitive-service-openai-customfilter.param.json
+                  deploymentMode: Incremental
+                  useWithoutJSON: true
+                  overrideParameters:
+                    -openAIInstance $(openAIname)
+
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision Cognitive Service GPT-4o-mini Model
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/cognitive-service-openai-deployment.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/cognitive-service-openai-deployment-gpt4o-mini.param.json
+                  deploymentMode: Incremental
+                  useWithoutJSON: true
+                  overrideParameters:
+                    -openAIInstance $(openAIname)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision Cognitive Service GPT-4.1-mini Model
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(OpenAI2Location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/cognitive-service-openai-deployment.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/cognitive-service-openai-deployment-gpt41-mini.param.json
+                  deploymentMode: Incremental
+                  useWithoutJSON: true
+                  overrideParameters:
+                    -openAIInstance $(openAIname)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision AI Search
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/cognitive-search.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/ai-search-service.param.json
+                  deploymentMode: Incremental
+                  useWithoutJSON: true
+                  deploymentOutputs: search
+                  overrideParameters:
+                    -cognitiveSearchName $(cognitiveSearchName)
+                    -tags {"roleAssignments1":"$(wa.appServicePrincipalId.value) Search Index Data Contributor|$(wa.appServicePrincipalId.value) Search Service Contributor","roleAssignments2":"$(azureADServicePrincipal) Search Index Data Contributor|$(azureADServicePrincipal) Search Service Contributor", "ingress1":"$(wa.appServiceName.value)"}
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision Log Analytics Workspace
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/log-analytics.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/log-analytics.param.json
+                  deploymentMode: Incremental
+                  deploymentOutputs: la
+                  useWithoutJSON: true
+                  overrideParameters:
+                    -workspaceName $(workspaceName)
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision App Insights
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/app-insights.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/app-insights.param.json
+                  deploymentMode: Incremental
+                  overrideParameters:
+                    -tags {"roleAssignments1":"$(wa.appServicePrincipalId.value) Monitoring Metrics Publisher|$(azureADServicePrincipal) Monitoring Metrics Publisher"} -workspaceResourceId $(la.workspaceResourceId.value)
+                    -appInsightsName $(appInsightsName)
+                  useWithoutJSON: true
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Update Agent App Service Tags
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/app-service.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/app-service.param.json
+                  deploymentMode: Incremental
+                  overrideParameters:
+                    -appServiceName $(appServiceName)
+                    -appServicePlanName $(appServicePlanName)
+                    -tags {"egress1":"$(ai.cognitiveServiceName.value)", "othercallers":"$(othercallers)"}
+                  useWithoutJSON: true
+
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision Storage Account
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/storage-account.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/storage-account.param.json
+                  deploymentMode: Incremental
+                  deploymentOutputs: sa
+                  overrideParameters:
+                    -storageTagValues {"roleAssignments1":"$(wa.appServicePrincipalId.value) Storage File Data SMB Share Contributor|$(wa.appServicePrincipalId.value) Storage Blob Data Contributor",
+                    "roleAssignments2":"$(azureADServicePrincipal) Storage File Data SMB Share Contributor|$(azureADServicePrincipal) Storage Blob Data Contributor"}
+                    -storageAccountName $(storageAccountName)
+                  useWithoutJSON: true
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision Shared Key Vault
+                enabled: false
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/key-vault.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/test-agent-key-vault.param.json
+                  deploymentMode: Incremental
+                  overrideParameters:
+                    -vaultName $(sharedVaultName)
+                  useWithoutJSON: true
+                  deploymentOutputs: skv
+
+              - task: AzureResourceGroupDeployment@2
+                displayName: Provision Agent Key Vault
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  action: Create Or Update Resource Group
+                  resourceGroupName: $(resourceGroupName)
+                  location: $(location)
+                  templateLocation: Linked artifact
+                  csmFile: $(Pipeline.Workspace)/buildArtifacts/key-vault.json
+                  csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/test-agent-key-vault.param.json
+                  deploymentMode: Incremental
+                  overrideParameters:
+                    -objectIdList ["$(wa.appServicePrincipalId.value)"] 
+                    -accessPolicies [{"objectId":"$(SecretsGroupObjectId)","permissions":{"Secrets":["get","list","set"]}},{"objectId":"$(wa.appServicePrincipalId.value)","permissions":{"Secrets":["get","list"]}}]
+                    -vaultName $(vaultName)
+                  useWithoutJSON: true
+                  deploymentOutputs: akv
+
+              - task: AzureCLI@2
+                displayName: Seed Storage Secrets into Agent Key Vault
+                enabled: true
+                inputs:
+                  azureSubscription: $(subscriptionConnectionName)
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    # Fetch storage account key from the provisioned storage account
+                    ACCOUNT_KEY=$(az storage account keys list \
+                      --account-name $(storageAccountName) \
+                      --resource-group $(resourceGroupName) \
+                      --query "[0].value" -o tsv)
+
+                    # Build the full connection string
+                    CONN_STRING="DefaultEndpointsProtocol=https;AccountName=$(storageAccountName);AccountKey=${ACCOUNT_KEY};EndpointSuffix=core.windows.net"
+
+                    # Set secrets in the agent Key Vault (idempotent – overwrites if exists)
+                    az keyvault secret set --vault-name $(vaultName) \
+                      --name storageAccountKey --value "$ACCOUNT_KEY" --output none
+
+                    az keyvault secret set --vault-name $(vaultName) \
+                      --name storageConnectionString --value "$CONN_STRING" --output none
+
+                    echo "✅ Storage secrets seeded into $(vaultName)"

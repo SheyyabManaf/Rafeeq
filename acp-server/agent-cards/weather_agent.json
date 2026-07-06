@@ -1,0 +1,54 @@
+{
+  "name": "weather agent",
+  "description": "LangGraph agent that provides current weather updates.",
+  "metadata": {
+    "annotations": null,
+    "documentation": null,
+    "license": null,
+    "programming_language": null,
+    "natural_languages": null,
+    "framework": "langgraph",
+    "model": "gpt4o-mini",
+    "capabilities": null,
+    "domains": null,
+    "tags": null,
+    "created_at": null,
+    "updated_at": null,
+    "author": {
+      "name": "edgar palacios",
+      "email": "owner@example.com",
+      "url": null
+    },
+    "contributors": null,
+    "links": null,
+    "dependencies": null,
+    "recommended_models": null,
+    "bu": "IT",
+    "manager": {
+      "name": "andrei khurshudov",
+      "email": "owner@example.com",
+      "url": null
+    },
+    "greetings":"howdy",
+    "system_prompt": "You are a knowledgeable weather agent.",
+    "model_name":"openai-4omini",
+    "max_tokens": 2000,
+    "temperature": 0,
+    "qa_list": [{"question": "What are you?", "answer": "Best model ever."}],
+    "documents": [],
+    "sharepoint_links": ["sharepoint.awesome.com"],
+    "nicknames": [
+      "langgraph weather agent",
+      "weather agent"
+    ],
+    "simple_assistant": "false",
+    "public": "false",
+    "cci": "non-confidential"
+  },
+  "input_content_types": [
+    "*/*"
+  ],
+  "output_content_types": [
+    "*/*"
+  ]
+}

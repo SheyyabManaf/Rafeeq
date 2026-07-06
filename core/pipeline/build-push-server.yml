@@ -1,0 +1,219 @@
+trigger:
+  branches:
+    include:
+      - main
+      - qa
+      - dev
+  paths:
+    include:
+      - rafeeq/**
+      - config.json
+
+variables:
+  - template: variables/global.yml
+  - name: branchName
+    value: $(Build.SourceBranchName)
+  - name: imageName
+    value: $(image_tag):$(branchName)
+  - name: imageNameBuildId
+    value: $(image_tag):$(branchName)-$(Build.BuildId)
+  - ${{ if eq(variables['Build.SourceBranchName'], 'main') }}:
+    - template: variables/prod.yml
+  - ${{ if eq(variables['Build.SourceBranchName'], 'qa') }}:
+    - template: variables/qa.yml
+  - ${{ if eq(variables['Build.SourceBranchName'], 'dev') }}:
+    - template: variables/dev.yml
+  - ${{ if eq(variables['Build.SourceBranchName'], 'devtest') }}:
+    - template: variables/dev.yml
+
+stages:
+  - stage: Build_Agent_Server
+    displayName: Build and Push Agent Server
+    pool:
+      vmImage: ubuntu-latest
+    jobs:
+
+      - job: Build_Image
+        steps:
+        - checkout: self
+          lfs: true
+
+        - script: |
+            python -m pip install --upgrade pip
+            pip install langgraph-cli==0.4.18
+          displayName: 'Install LangGraph CLI'
+
+        - script: |
+            python - <<'PY'
+            from pathlib import Path
+            import zipfile
+
+            templates_dir = Path("$(Pipeline.Workspace)") / "s" / "rafeeq" / "utils" / "specialized_tools" / "slidegen" / "templates"
+            templates = sorted(templates_dir.glob("*.pptx"))
+            if not templates:
+              raise SystemExit(f"No SlideGen PPTX templates found in {templates_dir}")
+
+            for template in templates:
+              data = template.read_bytes()
+              if data.startswith(b"version https://git-lfs.github.com/spec/v1"):
+                raise SystemExit(f"SlideGen PPTX template is a Git LFS pointer: {template}. Enable LFS checkout before building the image.")
+              if not zipfile.is_zipfile(template):
+                raise SystemExit(f"SlideGen PPTX template is not a valid PowerPoint file: {template}")
+              print(f"Validated SlideGen PPTX template: {template} ({template.stat().st_size} bytes)")
+            PY
+          displayName: 'Validate SlideGen PPTX Template'
+
+        - script: |
+            langgraph build -t $(imageName) -c "$(Pipeline.Workspace)/s/config.json"
+            docker tag $(imageName) $(imageNameBuildId)
+            docker images
+          displayName: 'Build Agent Server'
+
+        - task: JFrogDocker@1
+          displayName: Push Rafeeq Core API Image
+          retryCountOnTaskFailure: 5
+          inputs:
+            command: 'Push'
+            artifactoryConnection: 'Rafeeq Private Artifactory'
+            imageName: $(imageName)
+            threads: '3'
+            skipLogin: false
+
+        - task: JFrogDocker@1
+          displayName: Push Rafeeq Core API Image
+          retryCountOnTaskFailure: 5
+          inputs:
+            command: 'Push'
+            artifactoryConnection: 'Rafeeq Private Artifactory'
+            imageName: $(imageNameBuildId)
+            threads: '3'
+            skipLogin: false
+
+  - stage: DeployApp
+    displayName: 'Deploy API'
+    dependsOn: Build_Agent_Server
+    condition: succeeded()
+    jobs:
+      - deployment: DeploymentJob
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: $(deploymentEnv)
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureWebAppContainer@1
+                  condition: ne(variables['branchName'], 'main')
+                  displayName: Deploy Web App (dev/qa)
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    appName: $(coreAppServiceName)
+                    containers: '$(imageNameBuildId)'
+                    appSettings:
+                      -DOCKER_REGISTRY_SERVER_URL https://your-registry.example.com
+                      -DOCKER_REGISTRY_SERVER_PASSWORD @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=jfrogrepokey)
+                      -DOCKER_REGISTRY_SERVER_USERNAME <registry-username>
+                      -PORT 8000
+                      -APPLICATIONINSIGHTS_CONNECTION_STRING @Microsoft.KeyVault(VaultName=$(coreVaultName);SecretName=appinsightsconnstring)
+                      -BLOB_CONNECTION_STRING @Microsoft.KeyVault(VaultName=$(coreVaultName);SecretName=blobconnstring)
+                      -BLOB_CONTAINER files
+                      -AZURE_OPENAI_ENDPOINT https://$(openAiName).openai.azure.com/
+                      -AZURE_OPENAI_ENDPOINT_2 https://$(openAiName2).openai.azure.com/
+                      -AZURE_SEARCH_ENDPOINT https://$(cognitiveSearchName).search.windows.net
+                      -AZURE_DOC_ENDPOINT https://$(aiDocIntelName).cognitiveservices.azure.com/
+                      -AZURE_TRANSLATION_ENDPOINT https://$(aiTranslateName).cognitiveservices.azure.com/
+                      -REDIS_URI @Microsoft.KeyVault(VaultName=$(coreVaultName);SecretName=redisurl)
+                      -POSTGRES_URI @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=pguri)
+                      -LANGGRAPH_CLOUD_LICENSE_KEY @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=langgraphcloudkey)
+                      -TENANT_ID YOUR_AZURE_TENANT_ID
+                      -CLIENT_ID $(coreClientId)
+                      -CLIENT_SECRET @Microsoft.KeyVault(VaultName=$(coreVaultName);SecretName=clientsecret)
+                      -WEB_SEARCH_PROJECT_ENDPOINT $(webSearchProjectEndpoint)
+                      -AZURE_VISION_ENDPOINT https://$(visionName).cognitiveservices.azure.com/
+                      -WEB_SEARCH_AGENT_NAME $(webSearchAgentName)
+                      -SIMPLE_ASSISTANT_ENDPOINT https://$(saAppServiceName).azurewebsites.net
+                      -SIMPLE_ASSISTANT_API_URI $(simpleAssistantApiUri)
+                      -SESSIONS_POOL_MANAGEMENT_ENDPOINT $(sessionsPoolManagementEndpoint)
+                      -SENDGRID_API_KEY @Microsoft.KeyVault(VaultName=$(coreVaultName);SecretName=sendgridkey)
+                      -RAFEEQ_UI_URL $(uiDomain)
+                      -GCP_VERTEX_KEY @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=gcp-vertex-key)
+                      -GCP_VERTEX_PROJECT_ID $(gcpVertexProjectId)
+
+                - task: AzureWebAppContainer@1
+                  condition: eq(variables['branchName'], 'main')
+                  displayName: Deploy Web App (Slot)
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    appName: $(coreAppServiceName)
+                    deployToSlotOrASE: true
+                    slotName: $(branchName)
+                    containers: '$(imageNameBuildId)'
+                    appSettings:
+                      -DOCKER_REGISTRY_SERVER_URL https://your-registry.example.com
+                      -DOCKER_REGISTRY_SERVER_PASSWORD @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=jfrogrepokey)
+                      -DOCKER_REGISTRY_SERVER_USERNAME <registry-username>
+                      -PORT 8000
+                      -APPLICATIONINSIGHTS_CONNECTION_STRING @Microsoft.KeyVault(VaultName=$(coreVaultName);SecretName=appinsightsconnstring)
+                      -BLOB_CONNECTION_STRING @Microsoft.KeyVault(VaultName=$(coreVaultName);SecretName=blobconnstring)
+                      -BLOB_CONTAINER files
+                      -AZURE_OPENAI_ENDPOINT https://$(openAiName).openai.azure.com/
+                      -AZURE_OPENAI_ENDPOINT_2 https://$(openAiName2).openai.azure.com/
+                      -AZURE_SEARCH_ENDPOINT https://$(cognitiveSearchName).search.windows.net
+                      -AZURE_DOC_ENDPOINT https://$(aiDocIntelName).cognitiveservices.azure.com/
+                      -AZURE_TRANSLATION_ENDPOINT https://$(aiTranslateName).cognitiveservices.azure.com/
+                      -REDIS_URI @Microsoft.KeyVault(VaultName=$(coreVaultName);SecretName=redisurl)
+                      -POSTGRES_URI @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=pguri)
+                      -LANGGRAPH_CLOUD_LICENSE_KEY @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=langgraphcloudkey)
+                      -TENANT_ID YOUR_AZURE_TENANT_ID
+                      -CLIENT_ID $(coreClientId)
+                      -CLIENT_SECRET @Microsoft.KeyVault(VaultName=$(coreVaultName);SecretName=clientsecret)
+                      -WEB_SEARCH_PROJECT_ENDPOINT $(webSearchProjectEndpoint)
+                      -AZURE_VISION_ENDPOINT https://$(visionName).cognitiveservices.azure.com/
+                      -WEB_SEARCH_AGENT_NAME $(webSearchAgentName)
+                      -SIMPLE_ASSISTANT_ENDPOINT https://$(saAppServiceName).azurewebsites.net
+                      -SIMPLE_ASSISTANT_API_URI $(simpleAssistantApiUri)
+                      -SESSIONS_POOL_MANAGEMENT_ENDPOINT $(sessionsPoolManagementEndpoint)
+                      -SENDGRID_API_KEY @Microsoft.KeyVault(VaultName=$(coreVaultName);SecretName=sendgridkey)
+                      -RAFEEQ_UI_URL $(uiDomain)
+                      -GCP_VERTEX_KEY @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=gcp-vertex-key)
+                      -GCP_VERTEX_PROJECT_ID $(gcpVertexProjectId)
+
+                - task: AzureAppServiceManage@0
+                  condition: eq(variables['branchName'], 'main')
+                  displayName: Swap Main to Prod
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    Action: 'Swap Slots'
+                    WebAppName: $(coreAppServiceName)
+                    ResourceGroupName: $(resourceGroupName)
+                    SourceSlot: 'main'
+                    SwapWithProduction: true
+                    appSettings:
+                      -DOCKER_REGISTRY_SERVER_URL https://your-registry.example.com
+                      -DOCKER_REGISTRY_SERVER_PASSWORD @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=jfrogrepokey)
+                      -DOCKER_REGISTRY_SERVER_USERNAME <registry-username>
+                      -PORT 8000
+                      -APPLICATIONINSIGHTS_CONNECTION_STRING @Microsoft.KeyVault(VaultName=$(coreVaultName);SecretName=appinsightsconnstring)
+                      -BLOB_CONNECTION_STRING @Microsoft.KeyVault(VaultName=$(coreVaultName);SecretName=blobconnstring)
+                      -BLOB_CONTAINER files
+                      -AZURE_OPENAI_ENDPOINT https://$(openAiName).openai.azure.com/
+                      -AZURE_OPENAI_ENDPOINT_2 https://$(openAiName2).openai.azure.com/
+                      -AZURE_SEARCH_ENDPOINT https://$(cognitiveSearchName).search.windows.net
+                      -AZURE_DOC_ENDPOINT https://$(aiDocIntelName).cognitiveservices.azure.com/
+                      -AZURE_TRANSLATION_ENDPOINT https://$(aiTranslateName).cognitiveservices.azure.com/
+                      -REDIS_URI @Microsoft.KeyVault(VaultName=$(coreVaultName);SecretName=redisurl)
+                      -POSTGRES_URI @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=pguri)
+                      -LANGGRAPH_CLOUD_LICENSE_KEY @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=langgraphcloudkey)
+                      -TENANT_ID YOUR_AZURE_TENANT_ID
+                      -CLIENT_ID $(coreClientId)
+                      -CLIENT_SECRET @Microsoft.KeyVault(VaultName=$(coreVaultName);SecretName=clientsecret)
+                      -WEB_SEARCH_PROJECT_ENDPOINT $(webSearchProjectEndpoint)
+                      -AZURE_VISION_ENDPOINT https://$(visionName).cognitiveservices.azure.com/
+                      -WEB_SEARCH_AGENT_NAME $(webSearchAgentName)
+                      -SIMPLE_ASSISTANT_ENDPOINT https://$(saAppServiceName).azurewebsites.net
+                      -SIMPLE_ASSISTANT_API_URI $(simpleAssistantApiUri)
+                      -SESSIONS_POOL_MANAGEMENT_ENDPOINT $(sessionsPoolManagementEndpoint)
+                      -SENDGRID_API_KEY @Microsoft.KeyVault(VaultName=$(coreVaultName);SecretName=sendgridkey)
+                      -RAFEEQ_UI_URL $(uiDomain)
+                      -GCP_VERTEX_KEY @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=gcp-vertex-key)
+                      -GCP_VERTEX_PROJECT_ID $(gcpVertexProjectId)

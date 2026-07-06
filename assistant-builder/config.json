@@ -1,0 +1,25 @@
+{
+  "dockerfile_lines": [
+    "RUN apt-get update && apt-get install -y --no-install-recommends wget curl gnupg ca-certificates apt-transport-https unixodbc unixodbc-dev g++",
+    "RUN mkdir -p /etc/apt/keyrings && curl https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor -o /etc/apt/keyrings/microsoft.gpg",
+    "RUN echo 'deb [signed-by=/etc/apt/keyrings/microsoft.gpg] https://packages.microsoft.com/debian/12/prod bookworm main' > /etc/apt/sources.list.d/mssql-release.list",
+    "RUN apt-get update && ACCEPT_EULA=Y apt-get install -y msodbcsql18",
+    "RUN apt-get clean && rm -rf /var/lib/apt/lists/*"
+  ],
+  "graphs": {
+    "Database Assistant": "./agents/database_assistant/agent.py:make_graph",
+    "Simple Assistant": "./agents/simple_assistant/agent.py:make_graph",
+    "Power BI Assistant": "./agents/powerbi_assistant/agent.py:make_graph"
+  },
+  "http": {
+    "app": "./routes/assistant.py:app"
+  },
+  "auth": {
+    "path": "./security/auth.py:auth"
+  },
+  "python_version": "3.12",
+  "env": ".env",
+  "dependencies": [
+    "."
+  ]
+}

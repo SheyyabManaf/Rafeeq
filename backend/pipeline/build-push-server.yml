@@ -1,0 +1,174 @@
+trigger:
+  branches:
+    include:
+      - qa
+      - dev
+      - main
+  paths:
+    include:
+      - main.py/**
+      - requirements.txt
+      - pipeline/**
+      - routes/**
+      - services/**
+
+variables:
+  - template: variables/global.yml
+  - name: branchName
+    value: $(Build.SourceBranchName)
+  - name: imageName
+    value: $(image_tag):$(branchName)
+  - name: imageNameBuildId
+    value: $(image_tag):$(branchName)-$(Build.BuildId)
+  - ${{ if eq(variables['Build.SourceBranchName'], 'main') }}:
+    - template: variables/prod.yml
+  - ${{ if eq(variables['Build.SourceBranchName'], 'qa') }}:
+    - template: variables/qa.yml
+  - ${{ if eq(variables['Build.SourceBranchName'], 'dev') }}:
+    - template: variables/dev.yml
+  - ${{ if eq(variables['Build.SourceBranchName'], 'devtest') }}:
+    - template: variables/dev.yml
+
+stages:
+  - stage: Build_Agent_Server
+    displayName: Build Backend Server
+    pool:
+      vmImage: ubuntu-latest
+    jobs:
+      - job: Build_Image
+        steps:
+          - task: Docker@2
+            inputs:
+              command: 'build'
+              Dockerfile: "$(Pipeline.Workspace)/s/Dockerfile"
+              arguments: '--platform=linux/amd64 -t $(imageName) -t $(imageNameBuildId)'
+              addPipelineData: false
+              addBaseImageData: false
+
+          - task: JFrogDocker@1
+            displayName: Push Agent Server
+            retryCountOnTaskFailure: 5
+            inputs:
+              command: 'Push'
+              artifactoryConnection: 'Rafeeq Private Artifactory'
+              imageName: '$(imageName)'
+              threads: '3'
+              skipLogin: false
+
+          - task: JFrogDocker@1
+            displayName: Push Agent Server
+            retryCountOnTaskFailure: 5
+            inputs:
+              command: 'Push'
+              artifactoryConnection: 'Rafeeq Private Artifactory'
+              imageName: '$(imageNameBuildId)'
+              threads: '3'
+              skipLogin: false
+
+  - stage: DeployApp
+    displayName: 'Deploy API'
+    dependsOn: Build_Agent_Server
+    condition: succeeded()
+    jobs:
+      - deployment: DeploymentJob
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: $(deploymentEnv)
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureWebAppContainer@1
+                  condition: ne(variables['branchName'], 'main')
+                  displayName: Deploy Web App (dev/qa)
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    appName: $(backendAppServiceName)
+                    containers: '$(imageNameBuildId)'
+                    appSettings:
+                      -DOCKER_REGISTRY_SERVER_URL https://your-registry.example.com
+                      -DOCKER_REGISTRY_SERVER_PASSWORD @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=jfrogrepokey)
+                      -DOCKER_REGISTRY_SERVER_USERNAME <registry-username>
+                      -PORT 8000
+                      -FRONTEND_ORIGIN $(uiOrigin)
+                      -LANGGRAPH_API_URL "https://$(coreAppServiceName).azurewebsites.net"
+                      -POSTGRES_URI @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=pguri)
+                      -MYSQL_URI @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=mysqluri)
+                      -APPLICATION_INSIGHTS_CONNECTION_STRING @Microsoft.KeyVault(VaultName=$(backendVaultName);SecretName=app-insights-conn-string)
+                      -TENANT_ID YOUR_AZURE_TENANT_ID
+                      -CLIENT_ID $(backendClientId)
+                      -CLIENT_SECRET @Microsoft.KeyVault(VaultName=$(backendVaultName);SecretName=client-secret)
+                      -OPENAI_API_VERSION 2024-05-01-preview
+                      -AZURE_SEARCH_ENDPOINT "https://$(cognitiveSearchName).search.windows.net"
+                      -AZURE_OPENAI_ENDPOINT "https://$(openAiName).openai.azure.com/"
+                      -AZURE_VISION_ENDPOINT $(visionModelEndpoint)
+                      -BLOB_CONNECTION_STRING @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=blobconnstring)
+                      -SIMPLE_ASSISTANT_ENDPOINT "https://$(saAppServiceName).azurewebsites.net"
+                      -SIMPLE_ASSISTANT_API_URI "api://$(saClientId)/.default"
+                      -FOUNDRY_ENDPOINT $(foundryEndpoint)
+                      -ENCRYPTION_SECRET_KEY @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=encryption-secret)
+
+                - task: AzureWebAppContainer@1
+                  condition: eq(variables['branchName'], 'main')
+                  displayName: Deploy Web App (Slot)
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    appName: $(backendAppServiceName)
+                    deployToSlotOrASE: true
+                    slotName: $(branchName)
+                    containers: '$(imageNameBuildId)'
+                    appSettings:
+                      -DOCKER_REGISTRY_SERVER_URL https://your-registry.example.com
+                      -DOCKER_REGISTRY_SERVER_PASSWORD @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=jfrogrepokey)
+                      -DOCKER_REGISTRY_SERVER_USERNAME <registry-username>
+                      -PORT 8000
+                      -FRONTEND_ORIGIN $(uiOrigin)
+                      -LANGGRAPH_API_URL "https://$(coreAppServiceName).azurewebsites.net"
+                      -POSTGRES_URI @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=pguri)
+                      -MYSQL_URI @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=mysqluri)
+                      -APPLICATION_INSIGHTS_CONNECTION_STRING @Microsoft.KeyVault(VaultName=$(backendVaultName);SecretName=app-insights-conn-string)
+                      -TENANT_ID YOUR_AZURE_TENANT_ID
+                      -CLIENT_ID $(backendClientId)
+                      -CLIENT_SECRET @Microsoft.KeyVault(VaultName=$(backendVaultName);SecretName=client-secret)
+                      -OPENAI_API_VERSION 2024-05-01-preview
+                      -AZURE_SEARCH_ENDPOINT "https://$(cognitiveSearchName).search.windows.net"
+                      -AZURE_OPENAI_ENDPOINT "https://$(openAiName).openai.azure.com/"
+                      -AZURE_VISION_ENDPOINT $(visionModelEndpoint)
+                      -BLOB_CONNECTION_STRING @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=blobconnstring)
+                      -SIMPLE_ASSISTANT_ENDPOINT "https://$(saAppServiceName).azurewebsites.net"
+                      -SIMPLE_ASSISTANT_API_URI "api://$(saClientId)/.default"
+                      -FOUNDRY_ENDPOINT $(foundryEndpoint)
+                      -ENCRYPTION_SECRET_KEY @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=encryption-secret)
+
+                - task: AzureAppServiceManage@0
+                  condition: eq(variables['branchName'], 'main')
+                  displayName: Swap Main to Prod
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    Action: 'Swap Slots'
+                    WebAppName: $(backendAppServiceName)
+                    ResourceGroupName: $(resourceGroupName)
+                    SourceSlot: 'main'
+                    SwapWithProduction: true
+                    appSettings:
+                      -DOCKER_REGISTRY_SERVER_URL https://your-registry.example.com
+                      -DOCKER_REGISTRY_SERVER_PASSWORD @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=jfrogrepokey)
+                      -DOCKER_REGISTRY_SERVER_USERNAME <registry-username>
+                      -PORT 8000
+                      -FRONTEND_ORIGIN $(uiOrigin)
+                      -LANGGRAPH_API_URL "https://$(coreAppServiceName).azurewebsites.net"
+                      -POSTGRES_URI @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=pguri)
+                      -MYSQL_URI @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=mysqluri)
+                      -APPLICATION_INSIGHTS_CONNECTION_STRING @Microsoft.KeyVault(VaultName=$(backendVaultName);SecretName=app-insights-conn-string)
+                      -TENANT_ID YOUR_AZURE_TENANT_ID
+                      -CLIENT_ID $(backendClientId)
+                      -CLIENT_SECRET @Microsoft.KeyVault(VaultName=$(backendVaultName);SecretName=client-secret)
+                      -OPENAI_API_VERSION 2024-05-01-preview
+                      -AZURE_SEARCH_ENDPOINT "https://$(cognitiveSearchName).search.windows.net"
+                      -AZURE_OPENAI_ENDPOINT "https://$(openAiName).openai.azure.com/"
+                      -AZURE_VISION_ENDPOINT $(visionModelEndpoint)
+                      -BLOB_CONNECTION_STRING @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=blobconnstring)
+                      -SIMPLE_ASSISTANT_ENDPOINT "https://$(saAppServiceName).azurewebsites.net"
+                      -SIMPLE_ASSISTANT_API_URI "api://$(saClientId)/.default"
+                      -FOUNDRY_ENDPOINT $(foundryEndpoint)
+                      -ENCRYPTION_SECRET_KEY @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=encryption-secret)

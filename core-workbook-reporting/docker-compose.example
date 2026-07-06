@@ -1,0 +1,182 @@
+volumes:
+  langgraph-data:
+    driver: local
+  sa-langgraph-data:
+    driver: local
+  mysql-data:
+    driver: local
+services:
+  langgraph-redis:
+    image: redis:6
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: redis-cli ping
+      interval: 5s
+      timeout: 1s
+      retries: 5
+    profiles:
+      - full-stack
+      - core
+  langgraph-postgres:
+    image: postgres:16
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - langgraph-data:/var/lib/postgresql/data
+    healthcheck:
+      test: pg_isready -U postgres
+      start_period: 10s
+      timeout: 1s
+      retries: 5
+      interval: 5s
+    profiles:
+      - full-stack
+      - core
+  sa-langgraph-postgres:
+    image: postgres:16
+    ports:
+      - "5434:5432"
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - sa-langgraph-data:/var/lib/postgresql/data
+    healthcheck:
+      test: pg_isready -U postgres
+      start_period: 10s
+      timeout: 1s
+      retries: 5
+      interval: 5s
+    profiles:
+      - full-stack
+  sa-langgraph-redis:
+    image: redis:6
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: redis-cli ping
+      interval: 5s
+      timeout: 1s
+      retries: 5
+    profiles:
+      - full-stack
+  mysql:
+    image: mysql:8.0
+    ports:
+      - "3306:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: app_mysql_root_pass
+      MYSQL_DATABASE: app_database
+      MYSQL_USER: app_user
+      MYSQL_PASSWORD: app_mysql_pass
+    volumes:
+      - mysql-data:/var/lib/mysql
+    command: --default-authentication-plugin=mysql_native_password
+    healthcheck:
+      test: [ "CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-papp_mysql_root_pass" ]
+      start_period: 30s
+      timeout: 10s
+      retries: 5
+      interval: 10s
+    profiles:
+      - full-stack
+      - core
+  sa:
+    image: your-registry.example.com/stratum/app/simple-assistant-server:latest
+    ports:
+      - "8124:8000"
+    depends_on:
+      sa-langgraph-redis:
+        condition: service_healthy
+      sa-langgraph-postgres:
+        condition: service_healthy
+    env_file:
+      - ../assistant-builder/.env
+    environment:
+      POSTGRES_URI: postgres://postgres:postgres@sa-langgraph-postgres:5432/postgres?sslmode=disable
+      REDIS_URI: redis://sa-langgraph-redis:6379
+    profiles:
+      - full-stack
+  core:
+    image: your-registry.example.com/stratum/app/core:latest
+    ports:
+      - "8123:8000"
+    depends_on:
+      langgraph-redis:
+        condition: service_healthy
+      langgraph-postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    profiles:
+      - full-stack
+      - core
+  backend:
+    image: your-registry.example.com/stratum/app/backend:latest
+    ports:
+      - "8081:8000"
+    depends_on:
+      langgraph-redis:
+        condition: service_healthy
+      langgraph-postgres:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+      core:
+        condition: service_healthy
+    env_file:
+      - ../backend/.env
+    profiles:
+      - full-stack
+  backend-core:
+    image: your-registry.example.com/stratum/app/backend:dev
+    pull_policy: always
+    ports:
+      - "8081:8000"
+    depends_on:
+      langgraph-redis:
+        condition: service_healthy
+      langgraph-postgres:
+        condition: service_healthy
+      core:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - CLIENT_ID=<client-id> # <backend-api-client>
+      - CLIENT_SECRET=<>
+      - BLOB_CONNECTION_STRING=<>
+      - APPLICATION_INSIGHTS_CONNECTION_STRING=InstrumentationKey=<appinsights-instrumentation-key>;IngestionEndpoint=https://eastus-8.in.applicationinsights.azure.com/;LiveEndpoint=https://eastus.livediagnostics.monitor.azure.com/;ApplicationId=<appinsights-application-id>
+      - MYSQL_URI=mysql://app_user:app_mysql_pass@mysql:3306/app_database
+    profiles:
+      - core
+  ui:
+    build:
+      context: ../ui
+      dockerfile: Dockerfile
+      args:
+        VITE_CORE_URL: http://localhost:8123
+        VITE_BACKEND_URL: http://localhost:8081
+        VITE_GRAPH_ID: agent
+        VITE_AUTH_CLIENT_ID: 146a06e8-6bcc-443a-9c2c-343b8d6b34fc
+        VITE_AUTH_TENANT_ID: YOUR_AZURE_TENANT_ID
+        VITE_AUTH_REDIRECT: http://localhost:5173
+    pull_policy: build
+    ports:
+      - "5173:8081"
+    depends_on:
+      langgraph-redis:
+        condition: service_healthy
+      langgraph-postgres:
+        condition: service_healthy
+      core:
+        condition: service_healthy
+    profiles:
+      - full-stack
+      - core

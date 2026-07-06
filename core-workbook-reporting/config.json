@@ -1,0 +1,23 @@
+{
+  "graphs": {
+    "agent": "./rafeeq/agent.py:graph",
+    "companion": "./rafeeq/companion.py:graph"
+  },
+  "env": ".env",
+  "python_version": "3.12",
+  "auth": {
+    "path": "./rafeeq/security/auth.py:auth"
+  },
+  "dockerfile_lines": [
+    "RUN apk add --no-cache cairo pango gdk-pixbuf harfbuzz shared-mime-info font-noto font-noto-cjk font-noto-emoji"
+  ],
+  "base_image": "langchain/langgraph-server:0.7.28",
+  "image_distro": "wolfi",
+  "dependencies": [
+    "./rafeeq",
+    "./rafeeq/agents/document_assistant",
+    "./rafeeq/agents/deep_research",
+    "./rafeeq/agents/vision_agent",
+    "./rafeeq/agents/data_analyst"
+  ]
+}

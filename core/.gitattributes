@@ -1,0 +1,1 @@
+rafeeq/utils/specialized_tools/slidegen/templates/*.pptx filter=lfs diff=lfs merge=lfs -text

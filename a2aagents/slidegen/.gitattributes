@@ -1,0 +1,2 @@
+# Track PPTX template files with Git LFS (binary files — do NOT diff them)
+*.pptx filter=lfs diff=lfs merge=lfs -text

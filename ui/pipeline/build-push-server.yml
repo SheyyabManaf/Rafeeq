@@ -1,0 +1,166 @@
+trigger:
+  branches:
+    include:
+      - main
+      - qa
+      - dev
+      - stealth
+  paths:
+    exclude:
+      - pipeline/**
+
+variables:
+  - template: variables/global.yml
+  - name: branchName
+    value: $(Build.SourceBranchName)
+  - name: imageName
+    value: $(image_tag):$(branchName)
+  - name: imageNameBuildId
+    value: $(image_tag):$(branchName)-$(Build.BuildId)
+  - ${{ if eq(variables['Build.SourceBranchName'], 'main') }}:
+    - template: variables/prod.yml
+  - ${{ if eq(variables['Build.SourceBranchName'], 'stealth') }}:
+      - template: variables/prod.yml
+  - ${{ if eq(variables['Build.SourceBranchName'], 'qa') }}:
+    - template: variables/qa.yml
+  - ${{ if eq(variables['Build.SourceBranchName'], 'dev') }}:
+    - template: variables/dev.yml
+  - ${{ if eq(variables['Build.SourceBranchName'], 'devtest') }}:
+    - template: variables/dev.yml
+
+stages:
+  - stage: Build_UI_Image
+    displayName: Build and Push UI iImage
+    pool:
+      vmImage: ubuntu-latest
+    jobs:
+
+      - job: Build_Image
+        steps:
+          - bash: |
+              echo "##vso[task.setvariable variable=ResolvedBuildDate]$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+            displayName: Set resolved build timestamp
+
+          - task: Docker@2
+            inputs:
+              command: 'build'
+              Dockerfile: "$(Pipeline.Workspace)/s/Dockerfile"
+              arguments: '--platform=linux/amd64 -t $(imageName) -t $(imageNameBuildId) --build-arg VITE_CORE_URL=$(uiDomain) --build-arg VITE_BACKEND_URL=$(uiDomain)/backend --build-arg VITE_GRAPH_ID=agent --build-arg VITE_AUTH_CLIENT_ID=$(uiClientId) --build-arg VITE_AUTH_TENANT_ID=YOUR_AZURE_TENANT_ID --build-arg VITE_AUTH_REDIRECT=$(uiDomain) --build-arg VITE_APPINSIGHTS_CONNECTION_STRING="$(uiAppInsightsConnectionString)" --build-arg VITE_CORE_API_SCOPES="$(coreApiScopes)" --build-arg VITE_BACKEND_API_SCOPES="$(backendApiScopes)" --build-arg VITE_BUILD_NUMBER="$(Build.BuildNumber)" --build-arg VITE_BUILD_DATE="$(ResolvedBuildDate)"'
+              addPipelineData: false
+              addBaseImageData: false
+
+          - task: JFrogDocker@1
+            displayName: Push Agent Server
+            retryCountOnTaskFailure: 5
+            inputs:
+              command: 'Push'
+              artifactoryConnection: 'Rafeeq Private Artifactory'
+              imageName: '$(imageName)'
+              threads: '3'
+              skipLogin: false
+            
+          - task: JFrogDocker@1
+            displayName: Push Agent Server
+            retryCountOnTaskFailure: 5
+            inputs:
+              command: 'Push'
+              artifactoryConnection: 'Rafeeq Private Artifactory'
+              imageName: '$(imageNameBuildId)'
+              threads: '3'
+              skipLogin: false
+
+  - stage: DeployApp
+    displayName: 'Deploy UI'
+    dependsOn: Build_UI_Image
+    condition: succeeded()
+    jobs:
+      - deployment: DeploymentJob
+        pool:
+          vmImage: 'ubuntu-latest'
+        environment: $(deploymentEnv)
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureWebAppContainer@1
+                  condition: eq(variables['branchName'], 'stealth')
+                  displayName: Deploy Web App (stealth)
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    appName: '<ui-app-prod>'
+                    containers: '$(imageNameBuildId)'
+                    startUpCommand: 'nginx -g "daemon off;"'
+                    appSettings:
+                      -DOCKER_REGISTRY_SERVER_URL https://your-registry.example.com
+                      -DOCKER_REGISTRY_SERVER_PASSWORD @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=jfrogrepokey)
+                      -DOCKER_REGISTRY_SERVER_USERNAME <registry-username>
+                      -PORT 8081
+                      -WEBSITES_PORT 8081
+                      -AZURE_TENANT_ID YOUR_AZURE_TENANT_ID
+                      -AZURE_CLIENT_ID $(uiClientId)
+                      -VITE_CORE_API_SCOPES $(coreApiScopes)
+                      -VITE_BACKEND_API_SCOPES $(backendApiScopes)
+                      -VITE_APPINSIGHTS_CONNECTION_STRING $(uiAppInsightsConnectionString)
+
+                - task: AzureWebAppContainer@1
+                  condition: and(ne(variables['branchName'], 'main'), ne(variables['branchName'], 'stealth'))
+                  displayName: Deploy Web App (dev/qa)
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    appName: $(uiAppServiceName)
+                    containers: '$(imageNameBuildId)'
+                    startUpCommand: 'nginx -g "daemon off;"'
+                    appSettings:
+                      -DOCKER_REGISTRY_SERVER_URL https://your-registry.example.com
+                      -DOCKER_REGISTRY_SERVER_PASSWORD @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=jfrogrepokey)
+                      -DOCKER_REGISTRY_SERVER_USERNAME <registry-username>
+                      -PORT 8081
+                      -WEBSITES_PORT 8081
+                      -AZURE_TENANT_ID YOUR_AZURE_TENANT_ID
+                      -AZURE_CLIENT_ID $(uiClientId)
+                      -VITE_CORE_API_SCOPES $(coreApiScopes)
+                      -VITE_BACKEND_API_SCOPES $(backendApiScopes)
+                      -VITE_APPINSIGHTS_CONNECTION_STRING $(uiAppInsightsConnectionString)
+
+                - task: AzureWebAppContainer@1
+                  condition: eq(variables['branchName'], 'main')
+                  displayName: Deploy Web App (Slot)
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    appName: $(uiAppServiceName)
+                    deployToSlotOrASE: true
+                    slotName: $(branchName)
+                    containers: '$(imageNameBuildId)'
+                    startUpCommand: 'nginx -g "daemon off;"'
+                    appSettings:
+                      -DOCKER_REGISTRY_SERVER_URL https://your-registry.example.com
+                      -DOCKER_REGISTRY_SERVER_PASSWORD @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=jfrogrepokey)
+                      -DOCKER_REGISTRY_SERVER_USERNAME <registry-username>
+                      -PORT 8081
+                      -WEBSITES_PORT 8081
+                      -AZURE_TENANT_ID YOUR_AZURE_TENANT_ID
+                      -AZURE_CLIENT_ID $(uiClientId)
+                      -VITE_CORE_API_SCOPES $(coreApiScopes)
+                      -VITE_BACKEND_API_SCOPES $(backendApiScopes)
+                      -VITE_APPINSIGHTS_CONNECTION_STRING $(uiAppInsightsConnectionString)
+
+                - task: AzureAppServiceManage@0
+                  condition: eq(variables['branchName'], 'main')
+                  displayName: Swap Main to Prod
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    Action: 'Swap Slots'
+                    WebAppName: $(uiAppServiceName)
+                    ResourceGroupName: $(resourceGroupName)
+                    SourceSlot: 'main'
+                    SwapWithProduction: true
+                    appSettings:
+                      -DOCKER_REGISTRY_SERVER_URL https://your-registry.example.com
+                      -DOCKER_REGISTRY_SERVER_PASSWORD @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=jfrogrepokey)
+                      -DOCKER_REGISTRY_SERVER_USERNAME <registry-username>
+                      -PORT 8081
+                      -AZURE_TENANT_ID YOUR_AZURE_TENANT_ID
+                      -AZURE_CLIENT_ID $(uiClientId)
+                      -VITE_CORE_API_SCOPES $(coreApiScopes)
+                      -VITE_BACKEND_API_SCOPES $(backendApiScopes)
+                      -VITE_APPINSIGHTS_CONNECTION_STRING $(uiAppInsightsConnectionString)

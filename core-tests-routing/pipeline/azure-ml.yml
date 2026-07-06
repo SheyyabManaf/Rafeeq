@@ -1,0 +1,296 @@
+trigger: none
+
+variables:
+  - template: variables/global.yml
+  - name: branchName
+    value: $(Build.SourceBranchName)
+  - ${{ if eq(variables['Build.SourceBranchName'], 'main') }}:
+      - template: variables/prod.yml
+  - ${{ if eq(variables['Build.SourceBranchName'], 'qa') }}:
+      - template: variables/qa.yml
+  - ${{ if eq(variables['Build.SourceBranchName'], 'dev') }}:
+      - template: variables/dev.yml
+
+stages:
+  - stage: Retrieve_and_Package_Artifacts
+    displayName: Retrieve and Package Pipeline Artifacts
+    pool:
+      vmImage: windows-latest
+    jobs:
+      - job: Package_Artifacts
+        displayName: Package Artifacts
+        steps:
+          - task: CopyFiles@2
+            displayName: Stage Template Parameters
+            inputs:
+              SourceFolder: pipeline
+              TargetFolder: $(Build.ArtifactStagingDirectory)
+          - task: JFrogGenericArtifacts@1
+            displayName: Download Artifactory Artifacts
+            inputs:
+              command: Download
+              connection: $(artifactoryConnectionName)
+              specSource: taskConfiguration
+              failNoOp: true
+              fileSpec: |
+                {
+                  "files": [    
+                    {
+                      "pattern": "*",
+                      "target": "$(Build.ArtifactStagingDirectory)/",
+                      "build": "com.<company>.cloud.azure:Storage-Account/$(storageAccountArtifactVersion)",
+                      "flat": "true"
+                    },
+                    {
+                      "pattern": "*",
+                      "target": "$(Build.ArtifactStagingDirectory)/",
+                      "build": "com.<company>.cloud.azure:Key-Vault/$(keyVaultArtifactVersion)",
+                      "flat": "true"
+                    },
+                    {
+                      "pattern": "*",
+                      "target": "$(Build.ArtifactStagingDirectory)/",
+                      "build": "com.<company>.cloud.azure:App-Insights/$(appInsightsArtifactVersion)",
+                      "flat": "true"
+                    },
+                    {
+                      "pattern": "*",
+                      "target": "$(Build.ArtifactStagingDirectory)/",
+                      "build": "com.<company>.cloud.azure:Cognitive-Service/$(cognitiveServiceArtifactVersion)",
+                      "flat": "true"
+                    },
+                    {
+                      "pattern": "*",
+                      "target": "$(Build.ArtifactStagingDirectory)/",
+                      "build": "com.<company>.cloud.azure:Log-Analytics/$(logAnalyticsArtifactVersion)",
+                      "flat": "true"
+                    },
+                    {
+                      "pattern": "*",
+                      "target": "$(Build.ArtifactStagingDirectory)/",
+                      "build": "com.<company>.cloud.azure:Machine-Learning-Service/$(mlServiceArtifactVersion)",
+                      "flat": "true"
+                    }
+                  ]
+                }
+          - task: PublishPipelineArtifact@1
+            displayName: Publish Artifactory Pipeline Artifacts
+            inputs:
+              path: $(Build.ArtifactStagingDirectory)
+              artifact: buildArtifacts
+
+  - stage: BuildResources
+    displayName: Build Resources
+    dependsOn:
+      - Retrieve_and_Package_Artifacts
+    jobs:
+      - deployment: Provision_Resources
+        displayName: Provision Resources
+        pool:
+          vmImage: windows-latest
+        environment: agents
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                # Provision Core API Services
+
+                - task: AzureResourceGroupDeployment@2
+                  displayName: Provision Azure ML Log Analytics Workspace
+                  enabled: true
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    action: Create Or Update Resource Group
+                    resourceGroupName: $(resourceGroupName)
+                    location: $(location)
+                    templateLocation: Linked artifact
+                    csmFile: $(Pipeline.Workspace)/buildArtifacts/log-analytics.json
+                    csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/log-analytics.param.json
+                    deploymentMode: Incremental
+                    overrideParameters:
+                      -workspaceName $(mlWorkspaceName)
+                    deploymentOutputs: la
+                    useWithoutJSON: true
+
+                - task: AzureResourceGroupDeployment@2
+                  displayName: Provision Azure ML App Insights
+                  enabled: true
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    action: Create Or Update Resource Group
+                    resourceGroupName: $(resourceGroupName)
+                    location: $(location)
+                    templateLocation: Linked artifact
+                    csmFile: $(Pipeline.Workspace)/buildArtifacts/app-insights.json
+                    csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/app-insights.param.json
+                    deploymentMode: Incremental
+                    overrideParameters:
+                      -appInsightsName $(mlAppInsightsName)
+                      -workspaceResourceId $(la.workspaceResourceId.value)
+                      -tags {"roleAssignments1":"$(azureADServicePrincipal) Monitoring Metrics Publisher"} #TODO
+                    deploymentOutputs: ai
+                    useWithoutJSON: true
+
+                - task: AzureResourceGroupDeployment@2
+                  displayName: Provision Azure ML Storage Account
+                  enabled: true
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    action: Create Or Update Resource Group
+                    resourceGroupName: $(resourceGroupName)
+                    location: $(location)
+                    templateLocation: Linked artifact
+                    csmFile: $(Pipeline.Workspace)/buildArtifacts/storage-account.json
+                    csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/storage-account.param.json
+                    deploymentMode: Incremental
+                    overrideParameters:
+                      -storageAccountName $(mlStorageAccountName)
+                      -storageTagValues {"roleAssignments1":"$(azureADServicePrincipal) Storage File Data SMB Share Contributor|$(azureADServicePrincipal) Storage Blob Data Contributor"}
+                    deploymentOutputs: sa
+                    useWithoutJSON: true
+
+                - task: AzureResourceGroupDeployment@2
+                  displayName: Provision Azure ML Key Vault
+                  enabled: true
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    action: Create Or Update Resource Group
+                    resourceGroupName: $(resourceGroupName)
+                    location: $(location)
+                    templateLocation: Linked artifact
+                    csmFile: $(Pipeline.Workspace)/buildArtifacts/key-vault.json
+                    csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/shared-key-vault.param.json
+                    deploymentMode: Incremental
+                    overrideParameters:
+                      -vaultName $(mlVaultName)
+                      -accessPolicies [{"objectId":"$(SecretsGroupObjectId)","permissions":{"Secrets":["get","list","set"]}}]
+                    deploymentOutputs: kv
+                    useWithoutJSON: true
+
+                - task: AzureResourceGroupDeployment@2
+                  displayName: Provision Machine Learning Service Workspace
+                  enabled: true
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    action: Create Or Update Resource Group
+                    resourceGroupName: $(resourceGroupName)
+                    location: $(location)
+                    templateLocation: Linked artifact
+                    csmFile: $(Pipeline.Workspace)/buildArtifacts/machine-learning-service.json
+                    csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/machine-learning-service.param.json
+                    deploymentMode: Incremental
+                    overrideParameters: >
+                      -workspaceName $(mlWorkspaceName)
+                      -storageAccountResourceId $(sa.storageAccountResourceId.value)  
+                      -keyVaultResourceId $(kv.vaultResourceId.value)  
+                      -applicationInsightsResourceId $(ai.appInsightsResourceId.value)
+                    deploymentOutputs: ml
+                    useWithoutJSON: true
+
+                - task: AzureResourceGroupDeployment@2
+                  displayName: Provision Machine Learning Service Hub
+                  enabled: true
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    action: Create Or Update Resource Group
+                    resourceGroupName: $(resourceGroupName)
+                    location: $(location)
+                    templateLocation: Linked artifact
+                    csmFile: $(Pipeline.Workspace)/buildArtifacts/machine-learning-service.json
+                    csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/machine-learning-service-hub.param.json
+                    deploymentMode: Incremental
+                    overrideParameters: >
+                      -workspaceName $(mlHubWorkspaceName)
+                      -storageAccountResourceId $(sa.storageAccountResourceId.value)  
+                      -keyVaultResourceId $(kv.vaultResourceId.value)  
+                      -applicationInsightsResourceId $(ai.appInsightsResourceId.value)
+                    deploymentOutputs: hub
+                    useWithoutJSON: true
+
+                - task: AzureResourceGroupDeployment@2
+                  displayName: Provision Machine Learning Project
+                  enabled: true
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    action: Create Or Update Resource Group
+                    resourceGroupName: $(resourceGroupName)
+                    location: $(location)
+                    templateLocation: Linked artifact
+                    csmFile: $(Pipeline.Workspace)/buildArtifacts/machine-learning-service-project.json
+                    csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/machine-learning-service-project.param.json
+                    deploymentMode: Incremental
+                    overrideParameters: >
+                      -projectName $(mlProjectName)
+                      -hubResourceId $(hub.workspaceResourceId.value)
+                    deploymentOutputs: project
+                    useWithoutJSON: true
+
+                - task: AzureResourceGroupDeployment@2
+                  displayName: Provision OpenAI Instance
+                  enabled: false
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    action: Create Or Update Resource Group
+                    resourceGroupName: $(resourceGroupName)
+                    location: $(location)
+                    templateLocation: Linked artifact
+                    csmFile: $(Pipeline.Workspace)/buildArtifacts/cognitive-service.json
+                    csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/cognitive-service-openai.param.json
+                    deploymentMode: Incremental
+                    overrideParameters:
+                      -name $(openAiName)
+                    deploymentOutputs: ais
+                    useWithoutJSON: true
+
+                - task: AzureResourceGroupDeployment@2
+                  displayName: Provision Machine Learning Datastores
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    action: Create Or Update Resource Group
+                    resourceGroupName: $(resourceGroupName)
+                    location: $(location)
+                    templateLocation: Linked artifact
+                    csmFile: $(Pipeline.Workspace)/buildArtifacts/machine-learning-service-datastore.json
+                    csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/machine-learning-service-datastore-blob.param.json
+                    deploymentMode: Incremental
+                    overrideParameters: >
+                      -projectName $(project.projectName.value)            
+                      -connectedServiceResourceId $(sa.blobStorageAccountResourceId.value)
+                    deploymentOutputs: dsblob
+                    useWithoutJSON: true
+
+                - task: AzureResourceGroupDeployment@2
+                  displayName: Provision Machine Learning Connections
+                  enabled: false
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    action: Create Or Update Resource Group
+                    resourceGroupName: $(resourceGroupName)
+                    location: $(location)
+                    templateLocation: Linked artifact
+                    csmFile: $(Pipeline.Workspace)/buildArtifacts/machine-learning-service-connections.json
+                    csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters/machine-learning-service-connections.param.json
+                    deploymentMode: Incremental
+                    overrideParameters: >
+                      -workspaceName $(project.projectName.value)    
+                      -connectedServiceEndpoint $(ais.cognitiveServiceEndpoint.value)        
+                      -connectedServiceResourceId $(ais.cognitiveServiceResourceId.value)
+                    deploymentOutputs: connections
+                    useWithoutJSON: true
+
+                - task: AzureResourceGroupDeployment@2
+                  displayName: Provision Machine Learning Model Deployment
+                  enabled: false
+                  inputs:
+                    azureSubscription: $(subscriptionConnectionName)
+                    action: Create Or Update Resource Group
+                    resourceGroupName: $(resourceGroupName)
+                    location: $(location)
+                    templateLocation: Linked artifact
+                    csmFile: $(Pipeline.Workspace)/buildArtifacts/machine-learning-service-model-deployment.json
+                    csmParametersFile: $(Pipeline.Workspace)/buildArtifacts/template-parameters//machine-learning-service-model-deployment.param.json
+                    deploymentMode: Incremental
+                    overrideParameters: >
+                      -workspaceName $(project.projectName.value)
+                    deploymentOutputs: model-deployment
+                    useWithoutJSON: true

@@ -1,0 +1,174 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"type": "docker-build",
+			"label": "docker-build",
+			"platform": "python",
+			"dockerBuild": {
+				"tag": "rafeeq:latest",
+				"dockerfile": "${workspaceFolder}/Dockerfile",
+				"context": "${workspaceFolder}",
+				"pull": true
+			}
+		},
+		{
+			"type": "docker-run",
+			"label": "docker-run: debug",
+			"dependsOn": [
+				"docker-build"
+			],
+			"python": {
+				"file": "core/agent.py"
+			}
+		},
+		{
+			"label": "build ops dashboard report",
+			"type": "shell",
+			"command": "python3",
+			"args": [
+				"ops-dashboard/build_report.py",
+				"--days",
+				"30",
+				"--adoption",
+				"ops-dashboard/adoption.json"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "inspect graph resolver",
+			"type": "shell",
+			"command": "python3",
+			"args": [
+				"-c",
+				"from ops_dashboard_identity_probe import main; main()"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "inspect graph resolver inline",
+			"type": "shell",
+			"command": "python3",
+			"args": [
+				"-c",
+				"import sys; sys.path.insert(0, 'ops-dashboard'); from identity_resolver import GraphUserResolver; r = GraphUserResolver(); print({'enabled': r.enabled(), 'tenant': bool(r.tenant_id), 'client': bool(r.client_id), 'secret': bool(r.client_secret)}); print(r.resolve('99771b1c-32c9-4d27-a41a-b9fc602e7af2'))"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "inspect graph resolver shell",
+			"type": "shell",
+			"command": "sh",
+			"args": [
+				"-lc",
+				"python3 - <<'PY'\nimport sys\nsys.path.insert(0, 'ops-dashboard')\nfrom identity_resolver import GraphUserResolver\nresolver = GraphUserResolver()\nprint({'enabled': resolver.enabled(), 'tenant': bool(resolver.tenant_id), 'client': bool(resolver.client_id), 'secret': bool(resolver.client_secret)})\nprint(resolver.resolve('99771b1c-32c9-4d27-a41a-b9fc602e7af2'))\nPY"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "inspect graph resolver shell v2",
+			"type": "shell",
+			"command": "sh",
+			"args": [
+				"-lc",
+				"python3 - <<'PY'\nimport sys\nsys.path.insert(0, 'ops-dashboard')\nfrom identity_resolver import GraphUserResolver\noid = \"99771b1c-32c9-4d27-a41a-b9fc602e7af2\"\nresolver = GraphUserResolver()\nprint({'enabled': resolver.enabled(), 'tenant': bool(resolver.tenant_id), 'client': bool(resolver.client_id), 'secret': bool(resolver.client_secret)})\nprint(resolver.resolve(oid))\nPY"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "probe graph identity script",
+			"type": "shell",
+			"command": "python3",
+			"args": [
+				"ops-dashboard/_probe_identity.py"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "probe graph identity script retry",
+			"type": "shell",
+			"command": "python3",
+			"args": [
+				"ops-dashboard/_probe_identity.py"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "check az graph token",
+			"type": "shell",
+			"command": "az",
+			"args": [
+				"account",
+				"get-access-token",
+				"--resource-type",
+				"ms-graph",
+				"--query",
+				"accessToken",
+				"-o",
+				"tsv"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "probe graph identity script backend fallback",
+			"type": "shell",
+			"command": "python3",
+			"args": [
+				"ops-dashboard/_probe_identity.py"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "rebuild ops dashboard report refreshed",
+			"type": "shell",
+			"command": "python3",
+			"args": [
+				"ops-dashboard/build_report.py",
+				"--days",
+				"30",
+				"--adoption",
+				"ops-dashboard/adoption.json"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "rebuild ops dashboard report final",
+			"type": "shell",
+			"command": "python3",
+			"args": [
+				"ops-dashboard/build_report.py",
+				"--days",
+				"30",
+				"--adoption",
+				"ops-dashboard/adoption.json"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "rebuild ops dashboard report trim copy",
+			"type": "shell",
+			"command": "python3",
+			"args": [
+				"ops-dashboard/build_report.py",
+				"--days",
+				"30",
+				"--adoption",
+				"ops-dashboard/adoption.json"
+			],
+			"isBackground": false
+		},
+		{
+			"label": "rebuild ops dashboard report footer cleanup",
+			"type": "shell",
+			"command": "python3",
+			"args": [
+				"ops-dashboard/build_report.py",
+				"--days",
+				"30",
+				"--adoption",
+				"ops-dashboard/adoption.json"
+			],
+			"isBackground": false
+		}
+	]
+}

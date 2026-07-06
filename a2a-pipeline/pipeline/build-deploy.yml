@@ -1,0 +1,132 @@
+# ============================================================================
+# LEGACY FILE - FOR REVIEW PURPOSE ONLY
+# This file is legacy and is kept only for review purposes.
+# The code has been moved to azure-pipelines.yml
+# ============================================================================
+
+# trigger:
+#   branches:
+#     include:
+#       - main
+#       - qa
+#       - dev
+#   paths:
+#     exclude:
+#       - pipeline/**
+
+
+# variables:
+#   - template: variables/global.yml
+#   - name: branchName
+#     value: $(Build.SourceBranchName)
+#   - ${{ if eq(variables['Build.SourceBranchName'], 'main') }}:
+#     - template: variables/prod.yml
+#   - ${{ if eq(variables['Build.SourceBranchName'], 'qa') }}:
+#     - template: variables/qa.yml
+#   - ${{ if eq(variables['Build.SourceBranchName'], 'dev') }}:
+#     - template: variables/dev.yml
+
+# stages:
+#   - stage: Build_Agent_Server
+#     displayName: Build Agent Server
+#     pool:
+#       vmImage: ubuntu-latest
+#     jobs:
+
+#       - job: Build_Image
+#         steps:
+#           - script: |
+#               echo "##vso[task.setvariable variable=image_name]$(image_tag):$(branchName)"
+#             displayName: 'Set Image Tag Variable'
+
+#           - task: Docker@2
+#             inputs:
+#               command: 'build'
+#               Dockerfile: "$(Pipeline.Workspace)/s/Dockerfile"
+#               arguments: '--platform=linux/amd64 -t $(image_name)'
+#               addPipelineData: false
+#               addBaseImageData: false
+
+#           - task: JFrogDocker@1
+#             displayName: Push Agent Server
+#             inputs:
+#               command: 'Push'
+#               artifactoryConnection: 'Rafeeq Private Artifactory'
+#               imageName: '$(image_name)'
+#               threads: '3'
+#               skipLogin: false
+
+#   - stage: DeployApp
+#     displayName: 'Deploy App'
+#     dependsOn: Build_Agent_Server
+#     condition: succeeded()
+#     jobs:
+#       - deployment: DeploymentJob
+#         pool:
+#           vmImage: 'ubuntu-latest'
+#         environment: $(deploymentEnv)
+#         strategy:
+#           runOnce:
+#             deploy:
+#               steps:
+#                 - task: AzureWebAppContainer@1
+#                   condition: ne(variables['branchName'], 'main')
+#                   displayName: Deploy Web App (dev/qa)
+#                   inputs:
+#                     azureSubscription: $(subscriptionConnectionName)
+#                     appName: $(agent_name)
+#                     containers: '$(image_tag):$(branchName)'
+#                     appSettings:
+#                       -DOCKER_REGISTRY_SERVER_URL https://your-registry.example.com
+#                       -DOCKER_REGISTRY_SERVER_PASSWORD @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=jfrogrepokey)
+#                       -DOCKER_REGISTRY_SERVER_USERNAME <registry-username>
+#                       -PORT 8000
+#                       -APPLICATIONINSIGHTS_CONNECTION_STRING $(appInsightsConnectionString)
+#                       -BLOB_CONNECTION_STRING $(blobConnectionString)
+#                       -BLOB_CONTAINER files
+#                       -AZURE_OPENAI_DEPLOYMENT openaigpt40mini
+#                       -AZURE_OPENAI_ENDPOINT https://$(openAIname).openai.azure.com/
+#                       -OPENAI_API_VERSION 2024-10-21
+
+#                 - task: AzureWebAppContainer@1
+#                   condition: eq(variables['branchName'], 'main')
+#                   displayName: Deploy Web App (Slot)
+#                   inputs:
+#                     azureSubscription: $(subscriptionConnectionName)
+#                     appName: $(agent_name)
+#                     deployToSlotOrASE: true
+#                     slotName: $(branchName)
+#                     containers: '$(image_tag):$(branchName)'
+#                     appSettings:
+#                       -DOCKER_REGISTRY_SERVER_URL https://your-registry.example.com
+#                       -DOCKER_REGISTRY_SERVER_PASSWORD @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=jfrogrepokey)
+#                       -DOCKER_REGISTRY_SERVER_USERNAME <registry-username>
+#                       -PORT 8000
+#                       -APPLICATIONINSIGHTS_CONNECTION_STRING $(appInsightsConnectionString)
+#                       -BLOB_CONNECTION_STRING $(blobConnectionString)
+#                       -BLOB_CONTAINER files
+#                       -AZURE_OPENAI_DEPLOYMENT openaigpt40mini
+#                       -AZURE_OPENAI_ENDPOINT https://$(openAIname).openai.azure.com/
+#                       -OPENAI_API_VERSION 2024-10-21
+
+#                 - task: AzureAppServiceManage@0
+#                   condition: eq(variables['branchName'], 'main')
+#                   displayName: Swap Main to Prod
+#                   inputs:
+#                     azureSubscription: $(subscriptionConnectionName)
+#                     Action: 'Swap Slots'
+#                     WebAppName: $(agent_name)
+#                     ResourceGroupName: $(resourceGroupName)
+#                     SourceSlot: 'main'
+#                     SwapWithProduction: true
+#                     appSettings:
+#                       -DOCKER_REGISTRY_SERVER_URL https://your-registry.example.com
+#                       -DOCKER_REGISTRY_SERVER_PASSWORD @Microsoft.KeyVault(VaultName=$(sharedVaultName);SecretName=jfrogrepokey)
+#                       -DOCKER_REGISTRY_SERVER_USERNAME <registry-username>
+#                       -PORT 8000
+#                       -APPLICATIONINSIGHTS_CONNECTION_STRING $(appInsightsConnectionString)
+#                       -BLOB_CONNECTION_STRING $(blobConnectionString)
+#                       -BLOB_CONTAINER files
+#                       -AZURE_OPENAI_DEPLOYMENT openaigpt40mini
+#                       -AZURE_OPENAI_ENDPOINT https://$(openAIname).openai.azure.com/
+#                       -OPENAI_API_VERSION 2024-10-21
